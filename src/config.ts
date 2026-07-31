@@ -44,6 +44,34 @@ export const config = {
   /** Greedy. Fork placement reads the distribution; sampling would hide it. */
   temperature: 0,
 
+  /**
+   * Every other sampler, neutralised — because `temperature: 0` is not on its own enough.
+   *
+   * LM Studio applies a repetition penalty by default (1.1) and does *not* reflect it in
+   * the logprobs it reports. Measured on `llama-3.2-1b` continuing `"Hello wor"`, the
+   * server served `" What"` at logprob -2.56 while listing `" I"` at -0.95 in that same
+   * position's own `top_logprobs`; sending `repeat_penalty: 1` makes it serve `" I"`.
+   *
+   * That breaks two things at once, and neither of them looks like a bug. The home row is
+   * *defined* as the model's most likely continuation (DESIGN.md §10), and a penalty steers
+   * it off that wherever a word repeats — which, in a continuation of the user's own prose,
+   * is constantly. And fork detection compares the taken token's probability against
+   * un-penalised alternatives, so at exactly those positions it reads an uncertainty the
+   * model never had and branches on the discrepancy.
+   *
+   * Samplers are not prompt content, so none of this perturbs the prefix or costs a cache
+   * hit. Re-check after an LM Studio upgrade: the defaults are theirs, not ours, and the
+   * failure is silent in both directions.
+   */
+  samplers: {
+    repeat_penalty: 1,
+    presence_penalty: 0,
+    frequency_penalty: 0,
+    top_p: 1,
+    min_p: 0,
+    top_k: -1,
+  },
+
   /** Alternatives per position — the free fork skeleton (DESIGN.md §3, §9). */
   topLogprobs: 5,
 

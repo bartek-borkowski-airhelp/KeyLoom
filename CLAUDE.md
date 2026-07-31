@@ -175,9 +175,9 @@ keydown ──▶ InputRouter ──▶ BufferStore ──┬──▶ GraphStor
   a phrasing of it, so a node's text is the whole path to it (see "The hotkey grid"). Each
   off-row branch also records the absolute prompt its phrase continues — its *stem* — which is
   what lets an expansion outlive the tree that paid for it. A tree leaving the screen is kept
-  against the prefix it continues, bounded and insertion-ordered, so a buffer that comes *back*
-  to that prefix gets its whole graph back rather than paying for it twice — which is what makes
-  undo instant.
+  against every prefix it was the graph for — the one it was grown for, and the one typing had
+  steered it onto — bounded and insertion-ordered, so a buffer that comes *back* to either
+  gets its whole graph back rather than paying for it twice, which is what makes undo instant.
 - **ExpansionScheduler** — the hard part. Owns the serial request queue, priority ordering,
   and cancellation. The order: the spine window (which is the whole home row, since the columns
   are cut out of one token run), extending it while it is short of a phrase or a column, then
@@ -311,7 +311,12 @@ they're worth stating.
   session is a no-op, not an error. Undo also restores the graph from the store's cache rather
   than regenerating — a tree is valid for one exact prefix, so a buffer returning to that prefix
   makes it exactly right again, and the commit that displaced it is the thing that put it there.
-  Only a state stashed mid-stream, or one further back than the cache reaches, costs a request.
+  Back on screen and finished are separate questions, and the cache answers only the first: a
+  tree stashed mid-stream, or one typing had steered onto this prefix rather than grown for it,
+  comes back pressable with the regeneration behind it. A hop committed out of a filtered tree
+  lands the undo on exactly such a state, so a tree is stashed against the prefix it was last on
+  screen for as well as the one it was grown for — otherwise the graph the user was reading is
+  the one state that cannot be given back. Only a miss past the cache leaves the graph waiting.
 - **A phrase never crosses a line break.** Not at a cut, not at token 0 of an expansion, and
   not as a branch's opening token: a newline is the model proposing a new paragraph, so a node
   that would offer one offers nothing instead. Easy hole to reopen — the checks live at three

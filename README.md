@@ -45,7 +45,11 @@ inserted, or a single typed character. Both go on one ordered stack, so an inter
 typing and hopping unwinds in the order you actually did it, and a hop still comes back whole
 from under text typed after it. Undoing also puts the graph that accompanied that state back
 from cache rather than regenerating it — the same argument re-rooting rests on, pointed
-backwards, so it costs no model request. Plain `⌫` still deletes one character.
+backwards — so the graph is back under your fingers immediately, and pressable. Whether that
+also saves the model request depends on what was cached: a finished graph for exactly this
+prefix costs nothing, while one that was still streaming, or one typing had steered here from a
+shorter prefix, comes back pressable with a refinement running behind it. Plain `⌫` still
+deletes one character.
 
 Typing steers the graph rather than dismissing it. Type `d` and the `delayed` branch survives
 instantly, with no round trip — it still prefix-matches — while the ones that don't disappear:

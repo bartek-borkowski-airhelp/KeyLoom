@@ -148,11 +148,16 @@ function commit(code: string): void {
  * it is rather than off the caret — so a hop still comes back whole with characters typed
  * after it, and those characters come back first.
  *
- * The graph half is the interesting one. Undo lands on a buffer state that has *been*
- * generated for, and a tree is valid for one exact prefix, so the graph that accompanied
- * that state is still exactly right and comes back out of the store's cache rather than off
- * the model — the §12 argument, backwards. Only an incomplete restore (a tree stashed
- * mid-stream) or a miss (undone further back than the cache reaches) pays for a request.
+ * The graph half is the interesting one. Undo lands on a buffer state the store has *been*
+ * this graph for, so the graph that accompanied that state comes back out of its cache
+ * rather than off the model — the §12 argument, backwards.
+ *
+ * Two questions, and they are not the same one. Whether the graph is back is about the
+ * screen, and a restore answers it. Whether it still owes a request is about the tree, and
+ * `complete` answers that: a tree stashed mid-stream, or one typing had steered onto this
+ * prefix rather than grown for it, is back and pressable but not finished, so the
+ * regeneration goes behind it. Only a real miss — undone further back than the cache
+ * reaches — leaves the graph stale while it waits.
  */
 function undo(): void {
   const action = buffer.undo();
@@ -168,16 +173,20 @@ function undo(): void {
   scheduler.cancel();
 
   const undone = action.kind === 'hop' ? 'Commit taken back' : 'Undone';
-  if (graph.restore(buffer.prefix, buffer.tail) && graph.complete()) {
+  const restored = graph.restore(buffer.prefix, buffer.tail);
+  if (restored && graph.complete()) {
     status.set('ok', `${undone} — graph restored from cache, no request`);
     status.clearLatency();
     return;
   }
 
-  // Nothing cached this far back, or what was cached had not finished. The restored tree
-  // stays on screen and pressable while the regeneration runs behind it, so this costs a
-  // request but never a blink.
-  status.set('idle', `${undone} — regenerating.`);
+  // Either nothing was cached this far back, or what was cached is not the finished graph
+  // for this buffer. Say which, because they read differently under the fingers: a restored
+  // graph is pressable while the regeneration runs behind it, and a miss is not.
+  status.set(
+    'idle',
+    restored ? `${undone} — graph restored, refining behind it.` : `${undone} — regenerating.`,
+  );
   schedule(buffer.prefix);
 }
 

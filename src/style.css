@@ -1,0 +1,146 @@
+:root {
+  --bg: #14161a;
+  --panel: #1b1e24;
+  --text: #e8e6e3;
+  --ghost: #6f7784;
+  --muted: #8a919c;
+  --accent: #7aa2f7;
+  --error: #f7768e;
+  --ok: #9ece6a;
+
+  --buffer-font: 17px/1.7 ui-monospace, "SF Mono", Menlo, monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+#app {
+  max-width: 60rem;
+  margin: 0 auto;
+  padding: 3rem 2rem;
+}
+
+.masthead h1 {
+  margin: 0;
+  font-size: 1.1rem;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+
+.masthead p {
+  margin: 0.4rem 0 1.5rem;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+/* ── Buffer ──────────────────────────────────────────────────────────────────
+   The textarea and mirror are stacked and must share an identical box model and
+   font, or the caret drifts away from the ghost text. Change one, change both. */
+
+.buffer {
+  position: relative;
+  background: var(--panel);
+  border: 1px solid #2a2f38;
+  border-radius: 10px;
+  min-height: 14rem;
+}
+
+.buffer__mirror,
+.buffer__input {
+  margin: 0;
+  padding: 1.25rem;
+  border: 0;
+  width: 100%;
+  min-height: 14rem;
+  font: var(--buffer-font);
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  letter-spacing: normal;
+}
+
+.buffer__mirror {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  color: var(--text);
+}
+
+.buffer__input {
+  position: relative;
+  background: transparent;
+  color: transparent;
+  caret-color: var(--accent);
+  resize: none;
+  outline: none;
+}
+
+.buffer__input::placeholder {
+  color: var(--muted);
+}
+
+.buffer:focus-within {
+  border-color: #3a4252;
+}
+
+.buffer__ghost {
+  color: var(--ghost);
+  font-style: italic;
+}
+
+/* ── Status ────────────────────────────────────────────────────────────── */
+
+.status {
+  display: flex;
+  align-items: baseline;
+  gap: 0.75rem;
+  margin-top: 0.9rem;
+  font-size: 0.82rem;
+  color: var(--muted);
+  min-height: 1.4rem;
+}
+
+.status__message::before {
+  content: "●";
+  margin-right: 0.45rem;
+  font-size: 0.7em;
+  vertical-align: middle;
+}
+
+.status[data-tone="busy"] .status__message {
+  color: var(--accent);
+}
+
+.status[data-tone="ok"] .status__message {
+  color: var(--ok);
+}
+
+.status[data-tone="error"] .status__message {
+  color: var(--error);
+}
+
+.status__hint {
+  color: var(--muted);
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 0.78rem;
+}
+
+.status__metrics {
+  margin-left: auto;
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  white-space: nowrap;
+}
+
+.status__metrics[data-cached="true"] {
+  color: var(--ok);
+}

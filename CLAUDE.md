@@ -4,11 +4,19 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project status
 
-Greenfield. As of 2026-07-31 the repo contains no application code — only this file and
-`docs/DESIGN.md`. The design is settled (see `docs/DESIGN.md` for decisions and rejected
-alternatives); the app has not been scaffolded yet.
+Milestone 1 is in (issue #1): Vite + TS scaffolded, and the buffer streams a live continuation
+as inline ghost text. `PredictionSource` is real and the assistant-prefill contract below is
+verified from inside the app. There is no graph, no hotkey grid and no expansion scheduler yet
+— the modules described under "Architecture" are the target shape, not the current one.
 
-Do not infer build/test commands from this file until `package.json` exists.
+```bash
+npm run dev        # Vite on :5173
+npm run app        # opens it chromeless in Chrome
+npm run typecheck  # tsc --noEmit
+npm run build      # typecheck + bundle
+```
+
+No test runner yet. `README.md` covers running it end to end.
 
 ## What KeyLoom is
 
@@ -85,6 +93,17 @@ Measured behaviour of the three framings, same buffer `"The flight was delayed"`
 
 Never send `role: "user"`, and never use `/v1/completions` — it silently returns
 `logprobs: null` rather than erroring, so the failure is easy to miss.
+
+**LM Studio serves no CORS headers**, and answers the preflight with a 400. So the request
+above works from `curl` and from Node but is blocked from the browser — a failure that looks
+like a dead server while LM Studio's own UI reports everything healthy. The app therefore calls
+`/api/model/v1` and `vite.config.ts` proxies it, keeping the request same-origin. Don't "fix"
+`config.baseUrl` back to an absolute `http://localhost:1234` URL; that reintroduces the block.
+
+**LM Studio also substitutes the loaded model** when the requested id doesn't resolve, and
+answers `200` with no warning. Since serving an instruct model in place of a base one corrupts
+fork placement without erroring anywhere, the served model is read back off the stream and a
+mismatch is surfaced in the UI.
 
 ## Measured latency baselines
 

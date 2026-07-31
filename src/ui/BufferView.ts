@@ -64,6 +64,33 @@ export class BufferView {
     this.render();
   }
 
+  /**
+   * Insert committed text at the caret.
+   *
+   * `text` goes in exactly as given — the caller has already decided what the hop
+   * commits, and the buffer has to end up bit-identical to the prompt the model saw
+   * (DESIGN.md §12).
+   *
+   * No prefix change is announced. A commit re-roots the tree rather than regenerating
+   * it, so the caller drives what happens next; announcing here would kick off the
+   * regeneration that re-rooting exists to avoid.
+   */
+  insert(text: string): void {
+    const caret = this.caret;
+    const value = this.textarea.value;
+
+    this.textarea.value = value.slice(0, caret) + text + value.slice(caret);
+    const moved = caret + text.length;
+    this.textarea.setSelectionRange(moved, moved);
+
+    // The ghost described the continuation of the *old* prefix, and part of it has now
+    // been committed. Clear it rather than leave the committed words duplicated at the
+    // caret; the re-rooted spine replaces it within a frame.
+    this.ghost = '';
+    this.lastPrefix = this.prefix;
+    this.render();
+  }
+
   private get caret(): number {
     return this.textarea.selectionStart ?? this.textarea.value.length;
   }

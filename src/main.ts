@@ -1,17 +1,31 @@
 /**
- * Milestone 1 wiring: buffer → debounce → PredictionSource → ghost text.
+ * Wiring, and nothing else.
  *
- * This is the vertical slice from issue #1. There is no graph, no hotkeys and no
- * scheduler yet — the point is to prove the assistant-prefill contract and the
- * stream/abort plumbing inside the app. The dataflow is already the one-directional
- * shape the full architecture calls for: input mutates state, state drives
- * generation, generation results render.
+ * The dataflow is unidirectional and every arrow in it is here:
+ *
+ *   keydown ─▶ InputRouter ─▶ BufferView ─┬─▶ GraphStore ─▶ GraphView
+ *                                         └─▶ ExpansionScheduler ─▶ PredictionSource
+ *
+ * Input mutates the buffer, the buffer drives generation, generation results mutate the
+ * store, and the store renders. No component talks to the model directly and nothing
+ * renders from anywhere but a store snapshot.
+ *
+ * This is issue #2: the whole instrument at one depth. `maxDepth: 1` is the
+ * degrade-safe configuration and the current one (DESIGN.md §13) — the grid, fork
+ * detection, hotkey commit and re-rooting are all real; depth beyond the first column
+ * (#5) and priority scheduling across depths (#6) are not here yet.
  */
 import './style.css';
 import { config } from './config.ts';
+import { ExpansionScheduler, type SpineReport } from './graph/ExpansionScheduler.ts';
+import { GraphStore } from './graph/GraphStore.ts';
+import { glyphForCode } from './graph/keymap.ts';
+import type { GraphSnapshot } from './graph/types.ts';
+import { InputRouter } from './input/InputRouter.ts';
 import { PredictionSource } from './prediction/PredictionSource.ts';
-import { PredictionError, type PredictedToken } from './prediction/types.ts';
+import { PredictionError } from './prediction/types.ts';
 import { BufferView } from './ui/BufferView.ts';
+import { GraphView } from './ui/GraphView.ts';
 import { StatusBar } from './ui/StatusBar.ts';
 
 const root = document.querySelector<HTMLDivElement>('#app');
@@ -20,136 +34,178 @@ if (!root) throw new Error('#app not found');
 root.innerHTML = `
   <header class="masthead">
     <h1>KeyLoom</h1>
-    <p>Type — the model's continuation appears as ghost text at the caret.</p>
+    <p>
+      Type. Candidate phrasings appear to the right — hold <kbd>⌥</kbd> and press the key
+      in a slot to commit that whole phrase. <kbd>⌥H</kbd> is the home row, and the home
+      row is the model's most likely continuation.
+    </p>
   </header>
+  <div class="workbench"></div>
 `;
 
+const workbench = root.querySelector<HTMLDivElement>('.workbench');
+if (!workbench) throw new Error('.workbench not found');
+
 const status = new StatusBar(root);
+const graph = new GraphStore();
 const source = new PredictionSource();
 
-/**
- * Parsed top-k, kept for the fork detection that lands next. Nothing consumes it
- * yet; it's held (and exposed on `window.keyloom`) so the contract stays verifiable
- * from the console rather than only from a probe script.
- */
-let lastTokens: PredictedToken[] = [];
-
-let inFlight: AbortController | null = null;
 let debounceTimer: number | undefined;
 /**
- * The prefix of the last request that actually reached the model — used to tell a
- * warm hop from a cold one. Only a completed request prefills the KV cache, so this
- * is written on success, never at dispatch.
+ * The prefix of the last request that actually reached the model — used to tell a warm
+ * hop from a cold one. Only a completed request prefills the KV cache, so this is
+ * written on success, never at dispatch.
  */
 let lastPrompt = '';
 
-const view = new BufferView(root, {
+const view = new BufferView(workbench, {
   onPrefixChange: (prefix) => schedule(prefix),
 });
+const graphView = new GraphView(workbench, config.maxDepth);
+
+const scheduler = new ExpansionScheduler(source, graph, {
+  onSpine: (report) => reportSpine(report),
+  onError: (error) => reportError(error),
+});
+
+/**
+ * Render the graph.
+ *
+ * Staleness is derived rather than stored: a tree belongs to one exact buffer prefix,
+ * so a snapshot whose prefix isn't the buffer's is a superseded tree. It has to be
+ * repainted when the *buffer* moves as well as when the store does — the nodes stay on
+ * screen, and if they weren't re-marked they would go on reading as pressable while
+ * the store was already refusing them.
+ */
+function paint(snapshot: GraphSnapshot = graph.snapshot()): void {
+  const stale = snapshot.prefix !== view.prefix;
+  graphView.render(snapshot, stale);
+  // A ghost belongs at the caret it was generated for. A stale snapshot describes a
+  // prefix the buffer no longer has, so splicing its spine in would put words in the
+  // middle of a sentence the user is still typing.
+  if (!stale) view.setGhost(snapshot.ghost);
+}
+
+graph.subscribe(paint);
+
+new InputRouter(document, { onCommit: (code) => commit(code) });
 view.focus();
 
-function schedule(prefix: string): void {
-  // Supersede immediately: because LM Studio serializes requests, an un-cancelled
-  // stale request delays every live one behind it.
-  inFlight?.abort();
-  inFlight = null;
+/**
+ * Commit the node bound to `code`.
+ *
+ * The store returns null for an empty slot, for a branch that is not yet a readable
+ * phrase, and for any node belonging to a superseded tree — so this can only ever
+ * insert text the user could read in that slot.
+ */
+function commit(code: string): void {
+  const hop = graph.commit(code, view.prefix);
+  if (!hop) {
+    // Say which of the two refusals it was: an empty or still-expanding slot, or a
+    // tree that belongs to a prefix the buffer has since moved past. The question is
+    // about what is *on screen*, so it asks the snapshot — the graph the user is
+    // reading outlives its replacement's first frames.
+    status.set(
+      'idle',
+      graph.snapshot().prefix !== view.prefix
+        ? 'Regenerating — the graph on screen is superseded.'
+        : `Nothing bound to ⌥${glyphForCode(code)} yet.`,
+    );
+    return;
+  }
+
+  view.insert(hop.text);
   window.clearTimeout(debounceTimer);
 
+  // Re-root rather than regenerate. `hop.promoted` holds tokens the model produced past
+  // the committed phrase, from a prompt that is now the buffer itself, bit-identically —
+  // so they are still exactly valid and the new spine costs no request at all
+  // (DESIGN.md §12).
+  scheduler.run(view.prefix, hop.promoted);
+}
+
+function schedule(prefix: string): void {
+  window.clearTimeout(debounceTimer);
+  // The buffer moved, so anything in flight is continuing a prefix that no longer
+  // exists. Requests are serialized, so leaving it to finish costs more than its own
+  // slot — it delays every live request queued behind it, and a run that got as far as
+  // its branch expansions has several of those (DESIGN.md §9). Clearing the timer alone
+  // only stops the run that hadn't started.
+  scheduler.cancel();
+
   if (prefix.trim().length === 0) {
+    graph.clear();
     view.setGhost('');
     status.set('idle', 'Ready');
     status.clearLatency();
     return;
   }
 
-  debounceTimer = window.setTimeout(() => void predict(prefix), config.debounceMs);
+  // The live graph is deliberately left on screen — dimmed, and with its hotkeys
+  // refused — until the replacement lands. Blanking it on each keystroke is the
+  // passive-autocomplete flicker the project exists to replace (DESIGN.md §7).
+  // Prefix-filtering it into live branches instead is issue #3.
+  paint();
+  debounceTimer = window.setTimeout(() => scheduler.run(prefix), config.debounceMs);
 }
 
-async function predict(prefix: string): Promise<void> {
-  const controller = new AbortController();
-  inFlight = controller;
+function reportSpine(report: SpineReport): void {
+  const prefix = graph.prefix ?? '';
 
-  // A prompt that extends the previous one leaves the KV cache prefix intact, so
-  // this hop should land in the warm band. Typing mid-buffer or deleting won't.
-  const warm = lastPrompt !== '' && prefix.startsWith(lastPrompt);
-
-  status.set('busy', 'Predicting…');
-  // The previous ghost is deliberately left on screen until the first token of the
-  // new one arrives. Blanking it here would make the suggestion flicker on every
-  // keystroke, which is the passive-autocomplete feel the project exists to avoid
-  // (DESIGN.md §7).
-
-  try {
-    const result = await source.predict(prefix, {
-      signal: controller.signal,
-      onChunk: ({ text }) => {
-        if (controller.signal.aborted) return;
-        view.setGhost(text);
-      },
-    });
-
-    if (controller.signal.aborted) return;
-
-    // The ghost was built up by `onChunk`, but a stream can finish having emitted
-    // no content at all (an immediate EOS, or a body carrying only `[DONE]`).
-    // Without this the previous prefix's ghost would survive a successful empty
-    // response and read as a fresh suggestion for text the model never proposed.
-    view.setGhost(result.text);
-
-    lastPrompt = prefix;
-    lastTokens = result.tokens;
-
-    const tokensPerSecond = result.tokens.length / Math.max(result.totalMs - result.ttftMs, 1) * 1000;
-    if (result.servedModel !== config.model) {
-      // LM Studio substitutes the loaded model rather than erroring. Silently
-      // swapping a base model for an instruct one would show up as bad fork
-      // placement, not as a failure — so say it out loud.
-      status.set(
-        'error',
-        `Server answered with "${result.servedModel}", not "${config.model}".`,
-        `Load it with: lms load ${config.model} --gpu max -y`,
-      );
-    } else {
-      status.set('ok', warm ? 'Warm (prefix cache hit)' : 'Cold');
-    }
-    status.showLatency(result.ttftMs, tokensPerSecond, warm);
-    console.info(
-      `[keyloom] ${warm ? 'warm' : 'cold'} · TTFT ${result.ttftMs.toFixed(1)} ms · ` +
-        `${result.tokens.length} tok in ${result.totalMs.toFixed(1)} ms`,
-      { forks: forkSummary(result.tokens) },
+  if (report.servedModel !== config.model) {
+    // LM Studio substitutes the loaded model rather than erroring. Silently swapping a
+    // base model for an instruct one shows up as badly placed forks, not as a failure —
+    // so say it out loud.
+    status.set(
+      'error',
+      `Server answered with "${report.servedModel}", not "${config.model}".`,
+      `Load it with: lms load ${config.model} --gpu max -y`,
     );
-  } catch (error) {
-    if (controller.signal.aborted) return;
-    view.setGhost('');
-    status.clearLatency();
+    return;
+  }
 
-    if (error instanceof PredictionError) {
-      status.set('error', error.message, error.hint);
-      console.error(`[keyloom] ${error.kind}: ${error.message}`, error.hint ?? '');
-    } else {
-      status.set('error', 'Unexpected prediction failure.', String(error));
-      console.error('[keyloom] unexpected', error);
-    }
-  } finally {
-    if (inFlight === controller) inFlight = null;
+  if (report.requests === 0) {
+    // The §12 payoff, on screen: a commit that cost nothing to follow up.
+    status.set('ok', 'Re-rooted — spine promoted, no request');
+    status.clearLatency();
+    return;
+  }
+
+  const warm = lastPrompt !== '' && prefix.startsWith(lastPrompt);
+  lastPrompt = prefix;
+
+  const generationMs = Math.max(report.totalMs - report.ttftMs, 1);
+  status.set(
+    'ok',
+    report.reRooted ? 'Re-rooted — window extended' : warm ? 'Warm (prefix cache hit)' : 'Cold',
+  );
+  status.showLatency(report.ttftMs, (report.tokens / generationMs) * 1000, warm);
+}
+
+function reportError(error: unknown): void {
+  // Any stage can fail, including a branch expansion that runs after a good spine is
+  // already readable. Repaint from the store rather than blanking the ghost: what the
+  // store holds is still exactly what the user may commit, and clearing it would take a
+  // valid continuation off the caret while the store went on offering it.
+  paint();
+  status.clearLatency();
+
+  if (error instanceof PredictionError) {
+    status.set('error', error.message, error.hint);
+    console.error(`[keyloom] ${error.kind}: ${error.message}`, error.hint ?? '');
+  } else {
+    status.set('error', 'Unexpected prediction failure.', String(error));
+    console.error('[keyloom] unexpected', error);
   }
 }
 
-/**
- * Where the model was uncertain, and what it nearly said instead. Not used to build
- * anything yet — it's the console-visible proof that top-k is arriving.
- */
-function forkSummary(tokens: PredictedToken[]): Array<{ at: string; p: string; alts: string[] }> {
-  return tokens
-    .filter((token) => token.probability < 0.6)
-    .map((token) => ({
-      at: token.token,
-      p: token.probability.toFixed(2),
-      alts: token.alternatives.slice(1).map((alt) => alt.token),
-    }));
-}
-
-// Inspection handle. Handy for confirming the §6 contract from devtools.
+// Inspection handle. Handy for checking fork placement and slot assignment from
+// devtools without instrumenting the UI.
 Object.defineProperty(window, 'keyloom', {
-  value: { config, get lastTokens() { return lastTokens; } },
+  value: {
+    config,
+    get graph() {
+      return graph.snapshot();
+    },
+  },
 });

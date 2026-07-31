@@ -2,7 +2,24 @@
  * Every knob that points at the inference backend lives here. Nothing else in the
  * app should name a host, a port, or a model id — swapping LM Studio for Ollama or
  * `llama-server` is meant to be a base-URL change, not a refactor (DESIGN.md §4).
+ *
+ * The fork-detection knobs live here too, for the same reason: they decide where the
+ * graph branches, so they are the ones worth tuning, and tuning is impossible if
+ * they are buried as literals at a call site.
  */
+
+/**
+ * Which signal decides that the model was uncertain enough to branch.
+ *
+ * `top1` thresholds the probability of the token actually taken. `entropy` looks at
+ * the whole returned distribution instead, which is the better instrument once
+ * tuning seriously: top-1 alone cannot tell "two good options" (branch here) from
+ * "one good option and a long tail" (don't), because both can sit at p≈0.5
+ * (DESIGN.md §3). Left at `top1` because that is the calibration the thresholds
+ * below were picked against.
+ */
+export type ForkMetric = 'top1' | 'entropy';
+
 export const config = {
   /**
    * OpenAI-shaped API root, reached through the dev-server proxy declared in
@@ -35,4 +52,78 @@ export const config = {
    * tree; regeneration runs behind it (DESIGN.md §7).
    */
   debounceMs: 120,
+
+  /**
+   * How many columns of graph the grid may hold — graph depth, since keyboard column
+   * *is* depth (DESIGN.md §10).
+   *
+   * `maxDepth: 1` is the degrade-safe configuration (DESIGN.md §13): the whole loop
+   * runs — fork detection, spatial layout, hotkey commit, re-rooting — with no
+   * multi-depth scheduling to go wrong. It is the current setting, and the one to
+   * come back to if deeper expansion misbehaves.
+   */
+  maxDepth: 1,
+
+  /** See `ForkMetric`. */
+  forkMetric: 'top1' as ForkMetric,
+
+  /**
+   * `top1`: branch where the taken token's probability fell below this. 0.6 is the
+   * starting point from DESIGN.md §3 — high enough that near-certain words don't
+   * burn a hop, low enough to catch real phrasing choices.
+   */
+  forkTop1Probability: 0.6,
+
+  /** `entropy`: branch where the returned distribution exceeds this many bits. */
+  forkEntropyBits: 1,
+
+  /**
+   * A runner-up must be at least this probable to be offered as a branch. Guards the
+   * failure `top1` cannot see on its own: at p=0.55 with a second choice at p=0.02
+   * there is no phrasing decision, just a long tail, and offering it spends a request
+   * and a hotkey on a phrase nobody wants.
+   */
+  minAlternativeProbability: 0.05,
+
+  /**
+   * Words per node, at most. A hop that commits a whole clause undermines the
+   * deterministic control the project exists for (DESIGN.md §3), and an eight-word
+   * label is no longer glanceable.
+   */
+  maxPhraseWords: 6,
+
+  /**
+   * Words per node, at least — a floor on how early a fork may cut.
+   *
+   * Calibrated, not guessed. `llama-3.2-1b` turns out to be diffuse: measured over a
+   * 16-token continuation, only 2 of 16 positions had a top-1 probability above 0.6,
+   * with most sitting between 0.11 and 0.36. Uncertainty at nearly every position
+   * means a cut at nearly every position, and without a floor every node came out one
+   * word long — which throws away the entire premise that a keypress is worth several
+   * words.
+   *
+   * A floor is the right lever rather than a lower threshold: it keeps the branch
+   * point at the first genuine decision instead of sliding it to wherever the
+   * threshold happens to bite, and it needs no re-tuning on a sharper model, where it
+   * simply stops binding. Cuts still land on uncertainty — confident positions inside
+   * the floor are skipped, not cut at — so this is not a fixed chunk size.
+   */
+  minPhraseWords: 3,
+
+  /** Runners-up offered per fork — the upper and lower grid rows. */
+  maxSiblings: 2,
+
+  /**
+   * Tokens a promoted tail must carry to be worth re-rooting from rather than
+   * refetching. Below this the spine phrase can't be cut from it at all, so the
+   * saved request is not saved, just deferred.
+   */
+  minPromotedTokens: 4,
+
+  /**
+   * How many times the spine window may be extended when it ran out before the
+   * phrase was settled. Each extension is one serialized request (DESIGN.md §9), so
+   * this is a latency ceiling, not a quality knob.
+   */
+  maxSpineExtensions: 2,
 } as const;

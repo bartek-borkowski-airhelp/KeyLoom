@@ -9,9 +9,28 @@ that fall out of them.
 
 ## Current state
 
-Milestone 1 (issue #1): the buffer streams a live continuation as inline ghost text. No graph,
-no hotkeys yet — this slice exists to prove the inference contract and the streaming/abort
-plumbing inside the app.
+Milestones 1 and 2 (issues #1, #2): the whole instrument, at a single depth. Type, and three
+candidate phrasings appear to the right of the buffer, each with a live hotkey. Press one and
+the phrase commits and the next three appear.
+
+```
+                          ┌─────────────────────┐
+                          │ ⌥Y  by 30 minutes.  │   ▲ reach up
+                          ├─────────────────────┤
+ The flight was delayed   │ ⌥H  for 2 hours     │   ◀ home row = greedy spine
+            for 2 hours   ├─────────────────────┤
+        (ghost, = ⌥H)     │ ⌥N  due to a        │   ▼ reach down
+                          └─────────────────────┘
+```
+
+Hold `⌥` and press `H` (the model's own most likely continuation, under your resting index
+finger), `Y` (reach up) or `N` (reach down). Slots are positional: a key always means the same
+place in the grid, never a particular phrase, and an empty slot stays empty rather than being
+back-filled.
+
+Running at `maxDepth: 1`, the degrade-safe configuration — see `docs/DESIGN.md` §13. Not yet
+built: prefix-filtering the graph while typing (#3), hop-granular undo (#4), depth beyond the
+first column (#5), priority scheduling across depths (#6), SVG edges and hold-to-reveal (#7).
 
 ## Running it
 
@@ -66,10 +85,33 @@ invariant, not an optimisation.
 Cold requests (first one after a load, or after editing mid-buffer) run 50-200 ms. That's
 expected.
 
-Per-token `top_logprobs` are parsed and available now — `window.keyloom.lastTokens` in devtools
-— though nothing consumes them yet. They're the free fork skeleton the graph will be built
-from: one request yields the greedy spine *and* the alternatives at every position along it.
-Positions where top-1 drops below 0.6 are logged to the console as `forks`.
+`Re-rooted — spine promoted, no request` is what you should see after almost every commit, and
+it is the load-bearing one. The subtree under a node was generated from the prompt
+`buffer + path(node)`, and after committing that node the buffer *is* that prompt, bit for bit —
+so the tokens the model already produced past the committed phrase are still exactly valid and
+get promoted rather than refetched. A commit that reports a spine request instead means the
+promoted tail was too short to cut a phrase from, not that something broke.
+
+`window.keyloom.graph` in devtools dumps the current snapshot — every slot, its status, its
+hotkey and the exact text it would commit.
+
+## Tuning fork placement
+
+Where the graph branches is decided by named values in `src/config.ts`, and they are the knobs
+worth touching:
+
+| Knob | What it does |
+| --- | --- |
+| `forkTop1Probability` | Branch where the taken token fell below this probability |
+| `forkMetric` | `top1` or `entropy`; entropy is the better instrument once tuning seriously |
+| `minPhraseWords` / `maxPhraseWords` | Floor and ceiling on node length, in words |
+| `minAlternativeProbability` | How probable a runner-up must be to earn a hotkey |
+| `maxDepth` | Grid columns; `1` is the degrade-safe configuration |
+
+`minPhraseWords` exists because of a measurement, not a preference: `llama-3.2-1b` is diffuse —
+only 2 of 16 positions in a sample continuation were above p=0.6 — so the threshold alone fires
+almost everywhere and every node came out one word long. `CLAUDE.md` has the numbers. Re-measure
+before tuning, and before sizing the model up (#8).
 
 ## Scripts
 
@@ -85,15 +127,29 @@ Positions where top-1 drops below 0.6 are logged to the console as `forks`.
 ```
 vite.config.ts                 dev-server proxy to the model server (see CORS note above)
 src/
-  config.ts                    base URL, model id, decoding params — the only place they live
+  config.ts                    backend, decoding params and fork thresholds — the only place
+                               any of them live
   prediction/
     PredictionSource.ts        the only module that knows HTTP or LM Studio exists
     types.ts                   tokens, alternatives, typed errors
+  graph/
+    forks.ts                   streamed tokens → one readable phrase + its branch point
+    GraphStore.ts              which node is in which slot, and what a hotkey may commit
+    ExpansionScheduler.ts      the serial request queue, its ordering and cancellation
+    keymap.ts                  slot ↔ event.code, and the rule that a key means a place
+    types.ts                   slots, node status, continuations, hops
+  input/
+    InputRouter.ts             keydown → intent. event.code only, always preventDefault
   ui/
     BufferView.ts              textarea + mirror layer that renders ghost text at the caret
+    GraphView.ts               CSS Grid of fixed slots, right of the buffer
     StatusBar.ts               latency readout and error surface
-  main.ts                      buffer → debounce → prediction → ghost text
+  main.ts                      wiring, and nothing else
 ```
 
-If you touch `PredictionSource.ts`, read its header comment first. The endpoint and the message
-role are both non-obvious, and getting either wrong fails silently rather than loudly.
+Two files to read before editing them:
+
+- `PredictionSource.ts` — the endpoint and the message role are both non-obvious, and getting
+  either wrong fails silently rather than loudly.
+- `forks.ts` — the shape of the whole graph comes out of it, and the reasons a cut is or isn't
+  allowed somewhere are not guessable from the code alone.

@@ -3,20 +3,23 @@
  *
  * The dataflow is unidirectional and every arrow in it is here:
  *
- *   keydown ─▶ InputRouter ─▶ BufferView ─┬─▶ GraphStore ─▶ GraphView
- *                                         └─▶ ExpansionScheduler ─▶ PredictionSource
+ *   keydown ─▶ InputRouter ─▶ BufferStore ─┬─▶ GraphStore ─▶ GraphView
+ *                                          └─▶ ExpansionScheduler ─▶ PredictionSource
  *
  * Input mutates the buffer, the buffer drives generation, generation results mutate the
  * store, and the store renders. No component talks to the model directly and nothing
  * renders from anywhere but a store snapshot.
  *
+ * `BufferView` sits under `BufferStore` as its text surface: it reports what the user did
+ * to the text and renders the ghost, and the store keeps the ordered history of it.
+ *
  * The grid runs to `config.maxDepth` columns, so a keypress commits a whole path — see
  * `GraphStore` for what a column means. `maxDepth: 1` remains the degrade-safe
  * configuration and a one-line change back (DESIGN.md §13). Still to come: priority
- * scheduling across depths (#6), the rest of undo (#4 — the hop stack below is the part
- * of it a path commit requires), and SVG edges (#7).
+ * scheduling across depths (#6) and SVG edges with modifier-hold disclosure (#7).
  */
 import './style.css';
+import { BufferStore } from './buffer/BufferStore.ts';
 import { config } from './config.ts';
 import { ExpansionScheduler, type SpineReport } from './graph/ExpansionScheduler.ts';
 import { GraphStore } from './graph/GraphStore.ts';
@@ -40,7 +43,7 @@ root.innerHTML = `
       in a slot to commit everything on the path to it. The home row is the model's most
       likely continuation, so <kbd>⌥H</kbd> takes the next phrase and <kbd>⌥J</kbd> takes
       that one and the one after it; reach up or down for a different phrasing of the same
-      hop. <kbd>⌥⌫</kbd> takes a whole commit back.
+      hop. <kbd>⌥⌫</kbd> takes back your last action — a whole commit, or a character.
     </p>
   </header>
   <div class="workbench"></div>
@@ -60,20 +63,15 @@ let debounceTimer: number | undefined;
  * written on success, never at dispatch.
  */
 let lastPrompt = '';
-/**
- * Text each commit inserted, newest last — the hop stack `⌥⌫` pops.
- *
- * One entry per keypress, not per phrase: a depth-3 press inserted three phrases and is
- * one decision, so it comes back off in one action (DESIGN.md §11). This is the slice of
- * #4 that a path commit needs to be reversible at all; the rest of it — one ordered stack
- * shared with typed characters, and restoring the graph that accompanied a hop from cache
- * rather than regenerating it — belongs with the `BufferStore` that issue splits out.
- */
-const hops: string[] = [];
 
+// The view is the store's text surface: it reports what the user did, the store keeps the
+// ordered history of it. Both callbacks fire on user events, so neither runs before the
+// store below exists.
 const view = new BufferView(workbench, {
   onPrefixChange: (prefix) => schedule(prefix),
+  onEdit: (edit) => buffer.record(edit),
 });
+const buffer = new BufferStore(view);
 const graphView = new GraphView(workbench, clampDepth(config.maxDepth));
 
 const scheduler = new ExpansionScheduler(source, graph, {
@@ -91,7 +89,7 @@ const scheduler = new ExpansionScheduler(source, graph, {
  * the store was already refusing them.
  */
 function paint(snapshot: GraphSnapshot = graph.snapshot()): void {
-  const stale = snapshot.prefix !== view.prefix;
+  const stale = snapshot.prefix !== buffer.prefix;
   graphView.render(snapshot, stale);
   // A ghost belongs at the caret it was generated for. A stale snapshot describes a
   // prefix the buffer no longer has, so splicing its spine in would put words in the
@@ -103,7 +101,7 @@ graph.subscribe(paint);
 
 new InputRouter(document, {
   onCommit: (code) => commit(code),
-  onUndoHop: () => undoHop(),
+  onUndo: () => undo(),
 });
 view.focus();
 
@@ -115,7 +113,7 @@ view.focus();
  * insert text the user could read in that slot.
  */
 function commit(code: string): void {
-  const hop = graph.commit(code, view.prefix);
+  const hop = graph.commit(code, buffer.prefix);
   if (!hop) {
     // Say which of the two refusals it was: an empty or still-expanding slot, or a
     // tree that belongs to a prefix the buffer has since moved past. The question is
@@ -123,50 +121,64 @@ function commit(code: string): void {
     // reading outlives its replacement's first frames.
     status.set(
       'idle',
-      graph.snapshot().prefix !== view.prefix
+      graph.snapshot().prefix !== buffer.prefix
         ? 'Regenerating — the graph on screen is superseded.'
         : `Nothing bound to ⌥${glyphForCode(code)} yet.`,
     );
     return;
   }
 
-  view.insert(hop.text);
-  hops.push(hop.text);
+  // One entry on the undo stack, not one per phrase: the press was one decision however
+  // many columns of text it inserted (DESIGN.md §11).
+  buffer.commit(hop.text);
   window.clearTimeout(debounceTimer);
 
   // Re-root rather than regenerate. `hop.promoted` holds tokens the model produced past
   // the committed phrase, from a prompt that is now the buffer itself, bit-identically —
   // so they are still exactly valid and the new spine costs no request at all
   // (DESIGN.md §12).
-  scheduler.run(view.prefix, view.tail, hop.promoted);
+  scheduler.run(buffer.prefix, buffer.tail, hop.promoted);
 }
 
 /**
- * Take the last commit back whole, however many phrases it inserted.
+ * Reverse the user's last action — a whole commit, or a single typed character, whichever
+ * it actually was (DESIGN.md §11).
  *
- * Refused unless the hop's own characters are the ones at the caret. Typing after a commit
- * — or moving the caret away from it — puts something else there, and removing the hop
- * from under it would delete text the user typed; the ordered stack that lets typed
- * characters and hops unwind together is #4's, and until it exists this says so rather
- * than guessing.
+ * The buffer half is the store's: one ordered stack, one entry popped, spliced out of where
+ * it is rather than off the caret — so a hop still comes back whole with characters typed
+ * after it, and those characters come back first.
+ *
+ * The graph half is the interesting one. Undo lands on a buffer state that has *been*
+ * generated for, and a tree is valid for one exact prefix, so the graph that accompanied
+ * that state is still exactly right and comes back out of the store's cache rather than off
+ * the model — the §12 argument, backwards. Only an incomplete restore (a tree stashed
+ * mid-stream) or a miss (undone further back than the cache reaches) pays for a request.
  */
-function undoHop(): void {
-  const text = hops[hops.length - 1];
-  if (text === undefined || !view.prefix.endsWith(text)) {
-    status.set(
-      'idle',
-      text === undefined ? 'Nothing to undo.' : 'Nothing to undo at the caret.',
-    );
+function undo(): void {
+  const action = buffer.undo();
+  if (!action) {
+    // Undoing past the start of a session is a no-op. The user pressing once more than
+    // there was history for has not made a mistake, so this says so and stops.
+    status.set('idle', 'Nothing to undo.');
     return;
   }
 
-  hops.pop();
-  view.remove(text.length);
-  // Handed to the same path an edit takes: the graph on screen continued text that is no
-  // longer there, so it goes stale and unpressable while its replacement is fetched.
-  // Restoring the graph that accompanied the hop from cache instead — no round trip at
-  // all — is the other half of #4.
-  schedule(view.prefix);
+  // Whatever was about to be requested was for the buffer this undo has just left.
+  window.clearTimeout(debounceTimer);
+  scheduler.cancel();
+
+  const undone = action.kind === 'hop' ? 'Commit taken back' : 'Undone';
+  if (graph.restore(buffer.prefix, buffer.tail) && graph.complete()) {
+    status.set('ok', `${undone} — graph restored from cache, no request`);
+    status.clearLatency();
+    return;
+  }
+
+  // Nothing cached this far back, or what was cached had not finished. The restored tree
+  // stays on screen and pressable while the regeneration runs behind it, so this costs a
+  // request but never a blink.
+  status.set('idle', `${undone} — regenerating.`);
+  schedule(buffer.prefix);
 }
 
 function schedule(prefix: string): void {
@@ -195,12 +207,12 @@ function schedule(prefix: string): void {
   // Regeneration still runs, behind it. It is debounced so that outrunning the model
   // costs nothing but filtering, and it swaps in only once it has a phrase to show, so
   // nothing under the user's fingers moves while it is in flight.
-  graph.filter(prefix, view.tail);
+  graph.filter(prefix, buffer.tail);
   // The tail is read again when the timer fires: a forward delete changes it without
   // touching the prefix, so it never announced itself here, and the tree has to open on
   // the buffer as it actually is or its first filter measures against a baseline the
   // buffer has already left.
-  debounceTimer = window.setTimeout(() => scheduler.run(prefix, view.tail), config.debounceMs);
+  debounceTimer = window.setTimeout(() => scheduler.run(prefix, buffer.tail), config.debounceMs);
 }
 
 function reportSpine(report: SpineReport): void {

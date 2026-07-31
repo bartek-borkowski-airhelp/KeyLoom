@@ -7,7 +7,7 @@
  * mutates it, generation results mutate it, and it renders; nothing reads the model
  * directly.
  *
- * Four things here carry the instrument:
+ * Five things here carry the instrument:
  *
  * **A tree belongs to a prefix.** Every node describes a continuation of one exact
  * buffer prefix, so `prefix` is stored alongside them and every lookup is checked
@@ -40,6 +40,12 @@
  * **Slots are positional.** Rank 0 of the alternatives always takes the upper row and
  * rank 1 always the lower one, so a key means a place and not a phrase. An unexpandable
  * branch leaves its slot empty rather than letting the next one slide up (DESIGN.md §10).
+ *
+ * **A tree outlives the buffer state that displaced it.** Because a tree is valid for one
+ * exact prefix, a buffer that comes *back* to that prefix — by `⌥⌫`, by backspacing — can
+ * have its graph back instead of paying for it twice, so superseded trees are kept against
+ * the prefix they continue and `restore` looks one up. That is the §12 argument run
+ * backwards, and it is what makes undo cost no request (DESIGN.md §11).
  */
 import { config } from '../config.ts';
 import type { PredictedToken } from '../prediction/types.ts';
@@ -59,6 +65,16 @@ import type {
 const SIBLING_ROWS: readonly SlotRow[] = ['upper', 'lower'];
 
 const HOME_ROW: SlotRow = 'spine';
+
+/**
+ * How many superseded trees to keep against the prefixes they continue.
+ *
+ * Each is small — twelve branches and a window of tokens, with the tokens shared rather
+ * than copied — and this only has to cover the states an undo can plausibly walk back
+ * through. A miss costs a regeneration, never a wrong graph, so the bound is a memory
+ * decision and nothing more.
+ */
+const MAX_CACHED_TREES = 32;
 
 interface Branch {
   slot: Slot;
@@ -185,6 +201,14 @@ export class GraphStore {
    * merely visible; once they stop matching it is its own prefix that marks it stale.
    */
   private shown: Tree | null = null;
+  /**
+   * Trees that have been on screen, keyed by the buffer prefix each one continues.
+   *
+   * Insertion-ordered and bounded, so the oldest state falls out first. Written whenever a
+   * tree leaves the screen, read by `restore` when the buffer returns to a prefix one of
+   * them was grown for.
+   */
+  private readonly cache = new Map<string, Tree>();
   private listeners: Array<(snapshot: GraphSnapshot) => void> = [];
 
   subscribe(listener: (snapshot: GraphSnapshot) => void): void {
@@ -202,13 +226,16 @@ export class GraphStore {
    *
    * The tree being replaced stays on screen until this one has a phrase — the graph
    * does not blink empty for the duration of a request — and hands over its expansions,
-   * which any column of the new tree that continues the same prompt adopts.
+   * which any column of the new tree that continues the same prompt adopts. It is also
+   * stashed against its own prefix, so a buffer that comes back to that prefix gets it
+   * back whole rather than only its expansions (DESIGN.md §11).
    *
    * `tail` is the buffer's text after the caret, the baseline every later filter is
    * measured against.
    */
   open(prefix: string, tail: string, seed?: Continuation | null): void {
     const outgoing = this.tree;
+    if (outgoing) this.stash(outgoing);
     if (outgoing && hasVisibleNode(outgoing)) this.shown = outgoing;
     const usable = seed && seed.prompt === prefix ? seed.tokens : [];
     this.tree = {
@@ -254,6 +281,50 @@ export class GraphStore {
     this.notify();
   }
 
+  /**
+   * Put the graph that accompanied `bufferPrefix` back on screen, with no request, and
+   * report whether the tree now live is valid for it.
+   *
+   * This is the undo half of DESIGN.md §11, and it rests on the same observation §12 does,
+   * pointed backwards. A tree was generated from one exact prompt and is valid for
+   * precisely that prompt, so it does not stop being valid when the buffer moves on — only
+   * when the buffer moves on *and stays there*. Coming back to that prefix makes the
+   * stashed tree exactly right again, bit for bit, so undo can be instant and the graph
+   * never blinks through a regeneration it does not need.
+   *
+   * Two ways to be already right, and both matter. There may be a stashed tree for this
+   * prefix, which is the case after a commit or a landed regeneration. Or the *live* tree
+   * may still be the one: undoing inside the debounce window means nothing was ever
+   * requested to displace it, so there is nothing stashed and nothing to do but re-measure
+   * it against the buffer it is back on.
+   *
+   * A false return is not a failure, just a miss — the caller regenerates, which is what it
+   * would have done anyway.
+   */
+  restore(bufferPrefix: string, bufferTail: string): boolean {
+    const cached = this.cache.get(bufferPrefix);
+
+    if (cached) {
+      // The same rule `open` follows: a tree leaving the screen is kept. Undo does not only
+      // move backwards — reversing a deletion moves the buffer forward — so the state being
+      // displaced here is one that can be returned to as well.
+      if (this.tree) this.stash(this.tree);
+      this.tree = copyTree(cached, bufferTail);
+      // The restored tree is whole and readable, so there is nothing for a held tree to
+      // hold the screen against.
+      this.shown = null;
+    } else {
+      consume(this.tree, bufferPrefix, bufferTail);
+      consume(this.shown, bufferPrefix, bufferTail);
+    }
+
+    this.notify();
+    // Only the live tree counts. A held one may well match, but nothing is generating into
+    // it any more, so reporting it as restored would leave a half-filled graph on screen
+    // with no request coming to finish it.
+    return this.tree !== null && livePrefix(this.tree) === bufferPrefix;
+  }
+
   /** Drop the tree entirely. Only for an empty buffer — otherwise the graph blinks. */
   clear(): void {
     this.tree = null;
@@ -287,6 +358,20 @@ export class GraphStore {
   needsMoreSpine(): boolean {
     if (!this.tree || this.tree.spineSealed) return false;
     return this.tree.windowShort;
+  }
+
+  /**
+   * Whether the tree is finished: no more window to ask for, and every addressable slot
+   * resolved. False for an empty store.
+   *
+   * What a restored tree is measured against. A stashed tree is only worth as much as it
+   * had when it left the screen, and one stashed mid-stream comes back with a column still
+   * growing or a slot still `…` — nothing is generating into it any more, so the caller has
+   * to put a regeneration behind it. Complete means the opposite, and it is the claim the
+   * status line makes when it says an undo cost no request.
+   */
+  complete(): boolean {
+    return this.tree !== null && !this.needsMoreSpine() && this.pendingExpansions().length === 0;
   }
 
   appendSpineToken(token: PredictedToken): void {
@@ -493,6 +578,35 @@ export class GraphStore {
   }
 
   /**
+   * Keep a copy of a tree that is leaving the screen, against the prefix it continues.
+   *
+   * The prefix is the whole of the identity check, and it is exact rather than approximate:
+   * a hit is a tree generated from precisely this prompt, so the text it commits still lands
+   * bit-identically (DESIGN.md §12). That is why this needs no notion of *why* the buffer
+   * moved — an undo, a backspace and a retyped word all come back to the same key.
+   *
+   * A copy, because branches are mutated in place as expansions land and as typing filters
+   * them, and the original goes on living as `shown`. The tokens inside are immutable, so
+   * they are shared rather than cloned.
+   */
+  private stash(tree: Tree): void {
+    // Stored unfiltered, since it is stored against its own prefix — so what matters is
+    // whether it has anything readable *before* the typing that displaced it, not after.
+    const copy = copyTree(tree, tree.tail);
+    if (!hasVisibleNode(copy)) return;
+
+    // Re-inserting moves it to the back of the eviction order, which is what makes a state
+    // the user keeps returning to the last one to be dropped.
+    this.cache.delete(tree.prefix);
+    this.cache.set(tree.prefix, copy);
+
+    for (const key of this.cache.keys()) {
+      if (this.cache.size <= MAX_CACHED_TREES) break;
+      this.cache.delete(key);
+    }
+  }
+
+  /**
    * Re-derive every column from the tokens held so far. Cheap enough to run per streamed
    * token, which is what lets the home row paint as it arrives.
    *
@@ -646,6 +760,39 @@ function adopt(tree: Tree, slot: Slot, base: string, stem: string): Branch | nul
     // Absolute already — a promoted tail names the prompt it continues, and that prompt
     // is a fact about the model's output rather than about either tree.
     promoted: inherited.promoted,
+  };
+}
+
+/**
+ * A tree detached from the one it was copied from — safe to put away, and safe to bring
+ * back into a live store.
+ *
+ * `typed` is reset rather than carried, by both callers: a tree is stashed against the
+ * prefix it continues, so what is put away has had nothing typed into it, and what comes
+ * back has had nothing typed into it yet either. `tail` is the caller's, since the baseline
+ * for measuring the next keystroke is a fact about the buffer now and not about the tree.
+ *
+ * A branch caught mid-request goes back to `candidate`. Its request belonged to the run
+ * that was cancelled when this tree left the screen, and nothing will ever deliver into a
+ * copy — so `expanding` here would be a slot pulsing `…` at a hotkey that can never fire.
+ * As a candidate it is simply owed a request again.
+ */
+function copyTree(tree: Tree, tail: string): Tree {
+  const branches = new Map<string, Branch>();
+  for (const [key, branch] of tree.branches) {
+    branches.set(key, {
+      ...branch,
+      status: branch.status === 'expanding' ? 'candidate' : branch.status,
+    });
+  }
+
+  return {
+    ...tree,
+    typed: '',
+    tail,
+    source: [...tree.source],
+    branches,
+    inherited: new Map(tree.inherited),
   };
 }
 

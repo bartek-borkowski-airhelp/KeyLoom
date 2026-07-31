@@ -4,20 +4,20 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project status
 
-Milestones 1–3 and 5 are in (issues #1, #2, #3, #5). The buffer streams a live continuation as
+Milestones 1–5 are in (issues #1, #2, #3, #4, #5). The buffer streams a live continuation as
 inline ghost text; forks are cut out of the logprob stream into readable phrase nodes; the grid
 runs to **`maxDepth: 4`**, so
 all twelve slots are addressable and one keypress commits the whole path to a node. Committing
 re-roots the tree rather than regenerating it, and the columns past the commit shift left with
 their expansions intact. Typing steers the graph instead of destroying it: a typed character
 prefix-filters the live tree with no request, and the surviving branches stay pressable and
-commit only what has not been typed yet. `⌥⌫` takes a whole commit back, however many phrases it
-inserted. Every module named under "Architecture" now exists.
+commit only what has not been typed yet. `⌥⌫` reverses the last action off one ordered stack
+shared by hops and typed characters, and restores the graph that accompanied that state from
+cache rather than regenerating it. Every module named under "Architecture" now exists.
 
-Still to build: the rest of undo (#4 — one ordered stack shared with typed characters, and
-restoring a hop's graph from cache instead of regenerating), priority scheduling across depths
-(#6), SVG edges and modifier-hold disclosure (#7). `maxDepth: 1` remains the degrade-safe
-fallback and a one-line change (see "Known risks").
+Still to build: priority scheduling across depths (#6), SVG edges and modifier-hold disclosure
+(#7). `maxDepth: 1` remains the degrade-safe fallback and a one-line change (see "Known
+risks").
 
 ```bash
 npm run dev        # Vite on :5173
@@ -158,11 +158,15 @@ keydown ──▶ InputRouter ──▶ BufferStore ──┬──▶ GraphStor
 ```
 
 - **InputRouter** — classifies each keydown into: plain character, `⌥`+grid-key (commit),
-  `⌥⌫` (undo hop), or modifier-only (reveal labels). Dispatches; owns no state. Label
+  `⌥⌫` (undo), or modifier-only (reveal labels). Dispatches; owns no state. Label
   disclosure is #7.
-- **BufferStore** — the text, plus the hop/edit undo stack. Single source of truth for what
-  the user has actually committed. Not split out yet: `BufferView` holds the text and `main.ts`
-  holds the hop stack; one ordered stack shared with typed characters arrives with #4.
+- **BufferStore** — the text, plus one ordered undo stack holding hops and hand edits in the
+  order they happened. Single source of truth for what the user has actually committed. It
+  drives a `TextSurface` — `BufferView` is the one that exists — and holds no DOM. What one
+  action *is* comes out of `buffer/diff.ts`: every way the text can change arrives as a single
+  `input` event, so the edit is derived from the text rather than from keys, which is what puts
+  a paste, a drag and `⌘Z` on the stack as faithfully as a keystroke. Nothing coalesces runs of
+  typing — grouping by heuristic is what native undo was rejected for (DESIGN.md §11).
 - **GraphStore** — the current tree: nodes, their grid slots, their hotkeys, and per-node
   status (`candidate` → `expanding` → `ready`). A tree is stored against the exact buffer prefix
   it continues, plus the characters typed into it since — so a tree's prefix and its
@@ -170,7 +174,10 @@ keydown ──▶ InputRouter ──▶ BufferStore ──┬──▶ GraphStor
   a stale node" stays one comparison rather than a discipline. A column is one hop and a row is
   a phrasing of it, so a node's text is the whole path to it (see "The hotkey grid"). Each
   off-row branch also records the absolute prompt its phrase continues — its *stem* — which is
-  what lets an expansion outlive the tree that paid for it.
+  what lets an expansion outlive the tree that paid for it. A tree leaving the screen is kept
+  against the prefix it continues, bounded and insertion-ordered, so a buffer that comes *back*
+  to that prefix gets its whole graph back rather than paying for it twice — which is what makes
+  undo instant.
 - **ExpansionScheduler** — the hard part. Owns the serial request queue, priority ordering,
   and cancellation. The order: the spine window (which is the whole home row, since the columns
   are cut out of one token run), extending it while it is short of a phrase or a column, then
@@ -295,10 +302,16 @@ they're worth stating.
   What it does not carry over is where that prompt *splits* into path-so-far and own phrase:
   that is a fact about the tree holding it, not about the expansion, so an adopted one is
   re-split at its new base. Carrying the old split commits text already at the caret twice.
-- **Undo is hop-granular.** One `⌥⌫` removes one whole commit — at depth 3, three phrases of it
-  — because a hop is one decision however many characters it inserted. Plain `⌫` still deletes
-  one character. Typed characters and hops share one ordered undo stack, and restoring a hop's
-  graph from cache rather than regenerating is the part of this still owed (#4).
+- **Undo is hop-granular, and the stack is one stack.** One `⌥⌫` removes one whole commit — at
+  depth 4, four phrases of it — because a hop is one decision however many characters it
+  inserted. Plain `⌫` still deletes one character. Typed characters and hops go on one ordered
+  stack, so `⌥⌫` reverses the user's true last action rather than the last one of a favoured
+  kind, and each entry carries the offset it changed: a hop is cut out of *where it is*, which
+  is what lets it come back whole from under text typed after it. Undoing past the start of a
+  session is a no-op, not an error. Undo also restores the graph from the store's cache rather
+  than regenerating — a tree is valid for one exact prefix, so a buffer returning to that prefix
+  makes it exactly right again, and the commit that displaced it is the thing that put it there.
+  Only a state stashed mid-stream, or one further back than the cache reaches, costs a request.
 - **A phrase never crosses a line break.** Not at a cut, not at token 0 of an expansion, and
   not as a branch's opening token: a newline is the model proposing a new paragraph, so a node
   that would offer one offers nothing instead. Easy hole to reopen — the checks live at three

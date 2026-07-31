@@ -4,16 +4,17 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project status
 
-Milestones 1 and 2 are in (issues #1, #2). The buffer streams a live continuation as inline
+Milestones 1–3 are in (issues #1, #2, #3). The buffer streams a live continuation as inline
 ghost text; forks are cut out of the logprob stream into readable phrase nodes; three
 candidates render in the home-row column with live hotkeys; `⌥h`/`⌥y`/`⌥n` commit a whole
-phrase, and committing re-roots the tree rather than regenerating it. Every module named under
-"Architecture" now exists.
+phrase, and committing re-roots the tree rather than regenerating it. Typing steers the graph
+instead of destroying it: a typed character prefix-filters the live tree with no request, and
+the surviving branches stay pressable and commit only what has not been typed yet. Every
+module named under "Architecture" now exists.
 
 It runs at **`maxDepth: 1`** — the degrade-safe configuration (see "Known risks"). Still to
-build: prefix-filtering the live graph while typing (#3), hop-granular undo (#4), depth beyond
-the first column (#5), priority scheduling across depths (#6), SVG edges and modifier-hold
-disclosure (#7).
+build: hop-granular undo (#4), depth beyond the first column (#5), priority scheduling across
+depths (#6), SVG edges and modifier-hold disclosure (#7).
 
 ```bash
 npm run dev        # Vite on :5173
@@ -161,8 +162,9 @@ keydown ──▶ InputRouter ──▶ BufferStore ──┬──▶ GraphStor
   stack arrives with #4.
 - **GraphStore** — the current tree: nodes, their grid slots, their hotkeys, and per-node
   status (`candidate` → `expanding` → `ready`). A tree is stored against the exact buffer prefix
-  it continues, which is what makes "never bind a hotkey to a stale node" one comparison rather
-  than a discipline.
+  it continues, plus the characters typed into it since — so a tree's prefix and its
+  consumed-prefix offset together say which buffer it is valid for, and "never bind a hotkey to
+  a stale node" stays one comparison rather than a discipline.
 - **ExpansionScheduler** — the hard part. Owns the serial request queue, priority ordering,
   and cancellation. Currently the depth-1 shape: spine, then window extension, then runners-up
   in rank order. Priority across depths is #6.
@@ -251,9 +253,14 @@ they're worth stating.
   text the user could read in that slot.
 - **Typing filters the live tree before any request is made.** A typed character
   prefix-filters existing branches; surviving branches stay on screen and stay pressable with
-  zero round-trip. Regeneration happens in the background and swaps in when it lands. The
-  graph should never blink empty while the user types — that reduces the instrument to the
-  passive autocomplete the project exists to replace.
+  zero round-trip, committing only the part not yet typed. Regeneration happens in the
+  background and swaps in when it lands. The graph should never blink empty while the user
+  types — that reduces the instrument to the passive autocomplete the project exists to
+  replace. A branch that stops matching leaves its slot *empty*; it is never back-filled.
+- **A node renders only what it would still insert.** The consumed prefix is already at the
+  caret in real text, so a slot repeating it would read as a promise to type it twice. The one
+  exception is display-only: a consumed prefix that lands mid-word is shown dimmed alongside
+  the remainder, so the label stays a whole word rather than the fragment the model produced.
 - **Committing a hop re-roots the tree; it does not regenerate it.** The subtree under node
   `X` was generated from the prompt `buffer + path(X)`, and after committing `X` the buffer
   *is* `buffer + path(X)` — bit-identical. So the subtree is still exactly valid: promote it

@@ -30,10 +30,13 @@ export interface GraphNode {
   slot: Slot;
   status: NodeStatus;
   /**
-   * Exactly the characters this node appends to the buffer — verbatim model output,
-   * leading space and all. Never normalised: the buffer has to stay bit-identical to
-   * the prompt the model saw, or both the KV cache and re-rooting break
-   * (DESIGN.md §12). Empty until `ready`.
+   * Exactly the characters this node still appends to the buffer — verbatim model
+   * output, leading space and all. Never normalised: the buffer has to stay
+   * bit-identical to the prompt the model saw, or both the KV cache and re-rooting
+   * break (DESIGN.md §12). Empty until `ready`.
+   *
+   * "Still" is the filtering part: what the user has already typed of this node's own
+   * text is in `consumed` and has come off the front (DESIGN.md §7).
    */
   text: string;
   /**
@@ -45,13 +48,28 @@ export interface GraphNode {
   label: string;
   /** Characters already in the buffer that the label needs to be readable. */
   carried: string;
+  /**
+   * How much of this node's own text the user has already typed — the consumed-prefix
+   * offset (DESIGN.md §7). The node survived because it still prefix-matches this, and
+   * `text` is only the remainder past it. Uniform across surviving nodes, since they
+   * all continue the same buffer prefix, but it is a fact about the node: it is what
+   * makes the node pressable for a buffer its own tree never saw.
+   */
+  consumed: string;
   /** `event.code` that commits this node, and the glyph on that physical key. */
   code: string;
   glyph: string;
 }
 
 export interface GraphSnapshot {
-  /** The buffer prefix these nodes continue. Nodes are only valid for this prefix. */
+  /**
+   * The buffer prefix these nodes continue. Nodes are only valid for this prefix.
+   *
+   * This is the tree's own prefix *plus* whatever the user has since typed into it, so
+   * a filtered tree reports the prefix it has been steered onto rather than the one it
+   * was generated for — which is exactly why it goes on reading as live and pressable
+   * while its replacement is still in flight (DESIGN.md §7).
+   */
   prefix: string;
   /** Columns to render. Empty slots inside it stay empty (DESIGN.md §10). */
   depth: number;

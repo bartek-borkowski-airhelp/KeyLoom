@@ -14,6 +14,14 @@
  * against the buffer's current prefix. That is what makes "a hotkey never binds to a
  * stale node" a single comparison rather than a discipline.
  *
+ * **Typing steers a tree rather than killing it.** The characters typed past a tree's
+ * own prefix are kept as `typed`, and every branch is matched against them: a branch
+ * that still prefix-matches stays on screen and stays pressable, committing only the
+ * part the user has not typed yet, and one that does not disappears (DESIGN.md §7).
+ * A tree's prefix plus what has been typed into it is therefore the prefix it is
+ * currently valid for, and that — not the prefix it was generated for — is what the
+ * single comparison above is against.
+ *
  * **Slots are positional.** Rank 0 of the runners-up always takes the upper row and
  * rank 1 always the lower one, so a key means a place and not a phrase. An
  * unexpandable branch leaves its slot empty rather than letting the next one slide up
@@ -53,6 +61,24 @@ interface Branch {
 
 interface Tree {
   prefix: string;
+  /**
+   * Characters the user has typed past `prefix` since this tree was generated — the
+   * consumed-prefix offset, shared by every branch because every branch continues the
+   * same prefix (DESIGN.md §7). `prefix + typed` is what this tree is valid for now.
+   * Always empty on the tree currently being generated, since a buffer change cancels
+   * the run that was filling it.
+   */
+  typed: string;
+  /**
+   * The buffer's text after the caret, as of the last time `typed` was measured.
+   *
+   * Only what the user types is allowed into `typed`, and the caret prefix alone cannot
+   * say whether it was typed: moving the caret right over text that was already there
+   * extends the prefix exactly as typing does. The text after the caret is what
+   * separates them — typing at the caret leaves it alone, and every other kind of edit
+   * or caret move disturbs it.
+   */
+  tail: string;
   /** The greedy path continuing `prefix`. Grows as the stream arrives. */
   source: PredictedToken[];
   /** True once the scheduler has stopped extending the window. */
@@ -72,8 +98,10 @@ export class GraphStore {
    *
    * A new tree starts with nothing in it, and painting that emptiness is exactly the
    * passive-autocomplete flicker the project exists to replace (DESIGN.md §7) — so the
-   * previous tree is held here and goes on being rendered, marked stale by its own
-   * prefix and with its hotkeys refused, until the replacement has a phrase to show.
+   * previous tree is held here and goes on being rendered until the replacement has a
+   * phrase to show. It is filtered alongside the live one, so while its surviving
+   * branches still match what the user has typed they stay pressable rather than
+   * merely visible; once they stop matching it is its own prefix that marks it stale.
    */
   private shown: Tree | null = null;
   private listeners: Array<(snapshot: GraphSnapshot) => void> = [];
@@ -93,12 +121,17 @@ export class GraphStore {
    *
    * The tree being replaced stays on screen until this one has a phrase — the graph
    * does not blink empty for the duration of a request.
+   *
+   * `tail` is the buffer's text after the caret, the baseline every later filter is
+   * measured against.
    */
-  open(prefix: string, seed?: Continuation | null): void {
-    if (this.tree && hasPhrase(this.tree)) this.shown = this.tree;
+  open(prefix: string, tail: string, seed?: Continuation | null): void {
+    if (this.tree && hasVisibleNode(this.tree)) this.shown = this.tree;
     const usable = seed && seed.prompt === prefix ? seed.tokens : [];
     this.tree = {
       prefix,
+      typed: '',
+      tail,
       source: [...usable],
       spineSealed: false,
       lead: '',
@@ -106,6 +139,32 @@ export class GraphStore {
       branches: new Map(),
     };
     this.recut();
+  }
+
+  /**
+   * Steer what is on screen onto `bufferPrefix`, with no request and no round trip.
+   *
+   * This is the whole of DESIGN.md §7 on the store side. The characters typed past a
+   * tree's own prefix are recorded, and from then on every branch is matched against
+   * them: `delayed` survives the user typing `d` because it still prefix-matches, and
+   * commits only `elayed…`; branches that no longer match vanish, leaving their slots
+   * empty — never back-filled, because a key means a place (DESIGN.md §10).
+   *
+   * Anything that is not the user typing forward at the caret — a deletion, a caret
+   * move, an edit behind the caret — cannot be filtered onto at all. The offset resets,
+   * so the tree renders whole again and its own prefix marks it stale. That is also
+   * what makes backspacing restore branches the previous keystroke filtered away.
+   *
+   * Which is why this takes the text after the caret as well as the text before it. A
+   * caret walking right over text that is already in the buffer extends the prefix
+   * character by character exactly as typing does, and reading it as typing would let
+   * a branch be pressed for a remainder the user never typed — splicing the rest of the
+   * phrase in front of the text that filtered it.
+   */
+  filter(bufferPrefix: string, bufferTail: string): void {
+    consume(this.tree, bufferPrefix, bufferTail);
+    consume(this.shown, bufferPrefix, bufferTail);
+    this.notify();
   }
 
   /** Drop the tree entirely. Only for an empty buffer — otherwise the graph blinks. */
@@ -243,22 +302,31 @@ export class GraphStore {
 
   /**
    * What pressing `code` commits, or null if it commits nothing — which is the case
-   * for an empty slot, a branch that is not a readable phrase yet, and any node
-   * belonging to a superseded tree. A keypress must only ever insert text the user
-   * could read in that slot.
+   * for an empty slot, a branch that is not a readable phrase yet, a branch the typed
+   * text has filtered away, and any node belonging to a superseded tree. A keypress
+   * must only ever insert text the user could read in that slot.
+   *
+   * Resolved against the tree that is *on screen* rather than the one being generated,
+   * which is what lets a filtered branch stay pressable with no round trip. That is
+   * not a loosening: a tree only renders as live when `prefix + typed` is the buffer,
+   * so the text it inserts still lands bit-identically on the continuation the model
+   * produced. The comparison below is the same one the renderer makes, so pressable
+   * and readable remain the same set.
    */
   commit(code: string, prefix: string): Hop | null {
-    const tree = this.tree;
-    if (!tree || tree.prefix !== prefix) return null;
+    const tree = this.visible();
+    if (!tree || livePrefix(tree) !== prefix) return null;
 
     const slot = slotForCode(code);
     if (!slot || slot.depth > config.maxDepth) return null;
 
     const branch = tree.branches.get(slotKey(slot));
-    if (!branch || branch.status !== 'ready' || branch.text === '') return null;
+    if (!branch || branch.status !== 'ready') return null;
 
-    const seam = joinSeam(prefix, branch.text);
-    return { text: seam.text, promoted: seam.verbatim ? branch.promoted : null };
+    const match = matchBranch(tree, branch);
+    if (!match || match.remainder === '') return null;
+
+    return { text: match.remainder, promoted: match.verbatim ? branch.promoted : null };
   }
 
   snapshot(): GraphSnapshot {
@@ -267,22 +335,24 @@ export class GraphStore {
       return { prefix: '', depth: config.maxDepth, nodes: [], ghost: '', empty: true };
     }
 
+    const prefix = livePrefix(tree);
     const nodes: GraphNode[] = [];
     for (const branch of tree.branches.values()) {
       if (branch.slot.depth > config.maxDepth) continue;
-      const node = toNode(branch, tree.prefix);
+      const node = toNode(tree, branch, prefix);
       if (node) nodes.push(node);
     }
 
     const spine = tree.branches.get(slotKey(SPINE));
     return {
-      prefix: tree.prefix,
+      prefix,
       depth: config.maxDepth,
       nodes,
       // The ghost is the home-row phrase, so what `⌥h` commits is legible inline
-      // before the graph has even been read.
-      ghost: spine?.text ?? '',
-      empty: nodes.length === 0,
+      // before the graph has even been read. Filtered down to the remainder like any
+      // other node — the typed characters are already at the caret, in real text.
+      ghost: spine ? (matchBranch(tree, spine)?.remainder ?? '') : '',
+      empty: !nodes.some((node) => node.text !== ''),
     };
   }
 
@@ -292,21 +362,30 @@ export class GraphStore {
   }
 
   /**
-   * Which tree renders: the live one as soon as it has a phrase, and the one it
-   * replaced until then. Sealing counts as having arrived even with nothing to show —
-   * a stream that returned no phrase is an empty graph, not a reason to keep showing
-   * a prefix the buffer has moved past.
+   * Which tree renders: the live one as soon as it has something readable, and the one
+   * it replaced until then.
    *
-   * Only rendering reads this. A hotkey resolves against the live tree, so holding a
-   * superseded one on screen cannot make it pressable: it is painted stale, because its
-   * own prefix is what the renderer compares, and `commit` refuses it for the same
-   * reason.
+   * Emptiness is what decides it, and arriving is not the same as having something to
+   * show. A tree that sealed on a stream that returned no phrase, and a tree the typing
+   * has filtered down to nothing, are both an empty graph — and neither is a reason to
+   * take a readable one off the screen while the user is mid-keystroke, since the tree
+   * being held has been filtered by the same typed characters and whatever survived in
+   * it still continues the buffer. The graph clears only when both are empty.
+   *
+   * Rendering and `commit` both read this, and that is the point: one tree is on
+   * screen, so exactly one tree can be pressed. Whether it may be pressed is still the
+   * prefix comparison — a held tree the user has typed away from reports the prefix it
+   * matches, not the buffer's, and is refused for it.
    */
   private visible(): Tree | null {
     const tree = this.tree;
     if (!tree) return null;
-    if (hasPhrase(tree) || tree.spineSealed) return tree;
-    return this.shown ?? tree;
+    if (hasVisibleNode(tree)) return tree;
+    // Only worth holding while it still has something to hold the screen *with*. A
+    // held tree the typing has emptied is not better than the empty one replacing it,
+    // and preferring it would report a prefix the buffer has moved past for a graph
+    // with nothing in it either way.
+    return this.shown && hasVisibleNode(this.shown) ? this.shown : tree;
   }
 
   /**
@@ -365,31 +444,109 @@ export class GraphStore {
   }
 }
 
-/** Whether this tree has anything readable on screen yet. */
-function hasPhrase(tree: Tree): boolean {
-  return (tree.branches.get(slotKey(SPINE))?.text ?? '') !== '';
+/** The buffer prefix a tree currently continues: what it was grown for, plus typing. */
+function livePrefix(tree: Tree): string {
+  return tree.prefix + tree.typed;
+}
+
+/**
+ * Record how much of `bufferPrefix` this tree has had typed into it.
+ *
+ * Two conditions, and both are needed. The buffer must extend the tree's own prefix —
+ * anything else is not a continuation of it at all. And the text after the caret must
+ * be the same text as when the offset was last measured, because that is the only thing
+ * that distinguishes characters the user typed from characters the caret merely moved
+ * across. Failing either, the offset resets and the tree renders whole again rather than
+ * showing remainders of a match that no longer holds.
+ *
+ * The baseline moves either way: `typed` always means "typed since the caret last
+ * moved", so a tree steered onto a new caret position starts counting again from there.
+ */
+function consume(tree: Tree | null, bufferPrefix: string, bufferTail: string): void {
+  if (!tree) return;
+  const typedForward = bufferTail === tree.tail && bufferPrefix.startsWith(tree.prefix);
+  tree.typed = typedForward ? bufferPrefix.slice(tree.prefix.length) : '';
+  tree.tail = bufferTail;
+}
+
+/** What a branch still offers once the typed prefix is taken off its front. */
+interface Match {
+  /** Characters of this branch's own text the user has already typed. */
+  consumed: string;
+  /** What pressing it would insert now. Empty while the branch has no phrase yet. */
+  remainder: string;
+  /** Whether that remainder still joins the buffer as verbatim model output. */
+  verbatim: boolean;
+}
+
+/**
+ * Match a branch against what the user has typed, or null if it no longer matches.
+ *
+ * Two cases, because a branch is not always fully known. A `ready` branch has its whole
+ * phrase, so the test is one-sided — the phrase must start with what has been typed —
+ * and what is left over is what it commits. An unexpanded branch has only its opening
+ * token, so the test is two-sided: it survives while the typed text and the opening are
+ * still consistent with each other, in either direction, since typing past the opening
+ * says nothing about the phrase that has not been generated yet. It cannot be pressed
+ * either way, so a wrong guess there costs a `…` on screen and never a wrong commit.
+ *
+ * The comparison is against the text the branch would actually *insert* — `joinSeam`
+ * applied — not its raw tokens, so a branch whose leading space was dropped against a
+ * buffer that already ended in one still matches the letter the user typed next.
+ */
+function matchBranch(tree: Tree, branch: Branch): Match | null {
+  const known = branch.text !== '' ? branch.text : tree.lead + branch.seed;
+  const seam = joinSeam(tree.prefix, known);
+  const typed = tree.typed;
+
+  if (branch.text === '') {
+    const consistent = seam.text.startsWith(typed) || typed.startsWith(seam.text);
+    return consistent ? { consumed: typed, remainder: '', verbatim: true } : null;
+  }
+
+  if (!seam.text.startsWith(typed)) return null;
+  const remainder = seam.text.slice(typed.length);
+  // Typed out in full: there is nothing left for the key to insert, so the slot goes
+  // empty and the regeneration behind it is what refills the column.
+  return remainder === '' ? null : { consumed: typed, remainder, verbatim: seam.verbatim };
+}
+
+/** Whether this tree has anything readable on screen — after filtering. */
+function hasVisibleNode(tree: Tree): boolean {
+  for (const branch of tree.branches.values()) {
+    if (matchBranch(tree, branch)?.remainder) return true;
+  }
+  return false;
 }
 
 function setBranch(tree: Tree, branch: Branch): void {
   tree.branches.set(slotKey(branch.slot), branch);
 }
 
-function toNode(branch: Branch, prefix: string): GraphNode | null {
+function toNode(tree: Tree, branch: Branch, prefix: string): GraphNode | null {
   const code = codeForSlot(branch.slot);
   if (!code) return null;
 
+  // A branch filtered away leaves its slot empty rather than being replaced by the
+  // next one along — the slot is a place, not a queue position (DESIGN.md §10).
+  const match = matchBranch(tree, branch);
+  if (!match) return null;
+
   // A branch that finishes a word the user was part-way through typing reads as a
   // fragment on its own, so the typed part is carried into the label. Display only —
-  // `text` stays verbatim.
-  const continuesWord = branch.text !== '' && !/^\s/.test(branch.text) && /\S$/.test(prefix);
+  // `text` stays verbatim. `prefix` here already includes the typed characters, so
+  // this is also what shows the consumed prefix of a filtered branch.
+  const continuesWord =
+    match.remainder !== '' && !/^\s/.test(match.remainder) && /\S$/.test(prefix);
   const carried = continuesWord ? (/(\S+)$/.exec(prefix)?.[1] ?? '') : '';
 
   return {
     slot: branch.slot,
     status: branch.status,
-    text: branch.text,
-    label: branch.text.replace(/^\s+/, ''),
+    text: match.remainder,
+    label: match.remainder.replace(/^\s+/, ''),
     carried,
+    consumed: match.consumed,
     code,
     glyph: glyphForCode(code),
   };

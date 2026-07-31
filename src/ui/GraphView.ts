@@ -14,6 +14,11 @@
  * An unexpanded branch shows `…`, never its raw opening token. Model tokens are
  * subword fragments (`bec`, `ause`) and putting one on screen would defeat the point
  * of a glanceable overlay, so a node has no visible text until it has a phrase.
+ *
+ * A node renders only what it would still insert. What the user has already typed of it
+ * is at the caret in real text, so repeating it in the slot would read as a promise to
+ * type it twice — except where it sits mid-word, which `carried` shows dimmed so the
+ * label stays a whole word rather than the fragment the model actually produced.
  */
 import { GRID_ROWS, glyphForCode, codeForSlot, slotKey } from '../graph/keymap.ts';
 import type { GraphSnapshot, Slot } from '../graph/types.ts';
@@ -47,11 +52,16 @@ export class GraphView {
   }
 
   /**
-   * `stale` means the tree describes a prefix the buffer no longer has. The nodes stay
-   * on screen — blanking the graph on every keystroke is the passive-autocomplete
-   * flicker the project exists to avoid — but they are marked, and the store refuses
-   * their hotkeys, so nothing here can commit text the user isn't looking at.
-   * Prefix-filtering them into live branches instead is issue #3.
+   * `stale` means the tree describes a prefix the buffer no longer has, which after
+   * filtering means the user typed something none of its branches continue, or edited
+   * behind the caret. The nodes stay on screen — blanking the graph on every keystroke
+   * is the passive-autocomplete flicker the project exists to avoid — but they are
+   * marked, and the store refuses their hotkeys, so nothing here can commit text the
+   * user isn't looking at.
+   *
+   * A branch the typing filtered away is simply absent from the snapshot, so its slot
+   * paints empty. Nothing here compacts or reflows around it: an empty slot holds its
+   * place (DESIGN.md §10).
    */
   render(snapshot: GraphSnapshot, stale: boolean): void {
     this.el.dataset['stale'] = String(stale);

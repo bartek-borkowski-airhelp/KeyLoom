@@ -121,7 +121,7 @@ function commit(code: string): void {
   // the committed phrase, from a prompt that is now the buffer itself, bit-identically —
   // so they are still exactly valid and the new spine costs no request at all
   // (DESIGN.md §12).
-  scheduler.run(view.prefix, hop.promoted);
+  scheduler.run(view.prefix, view.tail, hop.promoted);
 }
 
 function schedule(prefix: string): void {
@@ -141,12 +141,21 @@ function schedule(prefix: string): void {
     return;
   }
 
-  // The live graph is deliberately left on screen — dimmed, and with its hotkeys
-  // refused — until the replacement lands. Blanking it on each keystroke is the
-  // passive-autocomplete flicker the project exists to replace (DESIGN.md §7).
-  // Prefix-filtering it into live branches instead is issue #3.
-  paint();
-  debounceTimer = window.setTimeout(() => scheduler.run(prefix), config.debounceMs);
+  // Steer the live graph onto the new buffer instead of invalidating it: branches that
+  // still prefix-match stay on screen and stay pressable with no round trip, and commit
+  // only what has not been typed yet. Blanking on each keystroke — or leaving the whole
+  // tree up but refusing it — is the passive-autocomplete flicker the project exists to
+  // replace (DESIGN.md §7). The repaint comes from the store, which notifies.
+  //
+  // Regeneration still runs, behind it. It is debounced so that outrunning the model
+  // costs nothing but filtering, and it swaps in only once it has a phrase to show, so
+  // nothing under the user's fingers moves while it is in flight.
+  graph.filter(prefix, view.tail);
+  // The tail is read again when the timer fires: a forward delete changes it without
+  // touching the prefix, so it never announced itself here, and the tree has to open on
+  // the buffer as it actually is or its first filter measures against a baseline the
+  // buffer has already left.
+  debounceTimer = window.setTimeout(() => scheduler.run(prefix, view.tail), config.debounceMs);
 }
 
 function reportSpine(report: SpineReport): void {

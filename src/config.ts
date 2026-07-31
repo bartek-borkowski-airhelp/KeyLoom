@@ -72,8 +72,21 @@ export const config = {
     top_k: -1,
   },
 
-  /** Alternatives per position — the free fork skeleton (DESIGN.md §3, §9). */
-  topLogprobs: 5,
+  /**
+   * Alternatives per position — the free fork skeleton (DESIGN.md §3, §9).
+   *
+   * 20, which is LM Studio's hard ceiling (`21` errors with `'top_logprobs' must be an
+   * integer between 0 and 20`). Far more than the two the grid can show, and that is the
+   * point: the extra ranks are not there to be *offered*, they are there to be *matched*.
+   * A word the user is typing has to be somewhere in this list or typing cannot steer the
+   * tree onto it at all — and it sits much further down than a fork's own runners-up.
+   * Measured after `"Hello"`: `","` is rank 1 at 0.38, and `" world"` is rank 9 at 0.014.
+   * At 5, typing `wor` filtered the graph to nothing.
+   *
+   * Costs no latency — it is the same request, and the tail is discarded unless typing
+   * reaches for it.
+   */
+  topLogprobs: 20,
 
   /**
    * Idle time after a keystroke before a request goes out. Typing filters the live
@@ -116,6 +129,23 @@ export const config = {
    * and a hotkey on a phrase nobody wants.
    */
   minAlternativeProbability: 0.05,
+
+  /**
+   * The same floor, for a candidate the user has already started typing.
+   *
+   * Two different questions, so two different thresholds. Unprompted, offering a 1%
+   * continuation spends a hotkey and a request on a phrase nobody asked for, and 0.05 is
+   * the guard against that. But once `wor` is in the buffer, `" world"` at 0.014 is not a
+   * guess about what the user wants — it is a *confirmation*, and the model's prior
+   * ranking has been superseded by evidence. Holding it to the unprompted floor would
+   * refuse to complete the word the user is visibly typing, which is the one thing typing
+   * ought to be able to steer.
+   *
+   * Low rather than zero: consistency with the typed characters is doing the filtering
+   * here, and it is a far sharper instrument than probability. This only keeps outright
+   * numerical noise out of a slot.
+   */
+  minTypedAlternativeProbability: 0.001,
 
   /**
    * Words per node, at most. A hop that commits a whole clause undermines the

@@ -282,7 +282,13 @@ export class GraphStore {
   filter(bufferPrefix: string, bufferTail: string): void {
     consume(this.tree, bufferPrefix, bufferTail);
     consume(this.shown, bufferPrefix, bufferTail);
-    this.notify();
+    // Re-cut, because typing does more than hide branches: it is evidence, and the fork
+    // test reads it (`forks.ts`). A candidate the model ranked far below the offering floor
+    // stops being a guess once the user has typed into it, so the slots are re-derived from
+    // the same tokens rather than merely emptied. Nothing is requested — the window is
+    // already here, and this only asks it a better question.
+    if (this.tree) this.recut();
+    else this.notify();
   }
 
   /**
@@ -662,9 +668,22 @@ export class GraphStore {
     let planted = 0;
     tree.windowShort = false;
 
+    // A re-cut can retire a branch — typing narrows which alternatives are worth a slot —
+    // and one backspace brings it straight back. Fold what this tree has already paid for
+    // into its own inherited map first, so a returning branch is adopted at its stem rather
+    // than re-requested. Same argument as `open`'s, applied to a tree replacing itself.
+    for (const [stem, expansion] of expansionsOf(tree)) tree.inherited.set(stem, expansion);
+
     while (planted < depth) {
       const tokens = tree.source.slice(start);
-      const phrase = cutPhrase(tokens, { precedingText: tree.prefix + base });
+      const phrase = cutPhrase(tokens, {
+        precedingText: tree.prefix + base,
+        // Typed characters are measured from the tree's prefix, so what this run has had
+        // typed into it is whatever is left once the columns before it are accounted for.
+        // Empty when the typing has not reached this column — or has already diverged from
+        // it, which makes the column unreachable and the question moot.
+        typed: tree.typed.startsWith(base) ? tree.typed.slice(base.length) : '',
+      });
       const settled = phrase.settled || tree.spineSealed;
 
       // Nothing readable in the window yet — not even one whole word. The column stays

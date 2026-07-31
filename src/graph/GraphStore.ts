@@ -7,7 +7,7 @@
  * mutates it, generation results mutate it, and it renders; nothing reads the model
  * directly.
  *
- * Four things here carry the instrument:
+ * Five things here carry the instrument:
  *
  * **A tree belongs to a prefix.** Every node describes a continuation of one exact
  * buffer prefix, so `prefix` is stored alongside them and every lookup is checked
@@ -40,6 +40,16 @@
  * **Slots are positional.** Rank 0 of the alternatives always takes the upper row and
  * rank 1 always the lower one, so a key means a place and not a phrase. An unexpandable
  * branch leaves its slot empty rather than letting the next one slide up (DESIGN.md §10).
+ *
+ * **A tree outlives the buffer state that displaced it.** Because a tree is valid for one
+ * exact prefix, a buffer that comes *back* to that prefix — by `⌥⌫`, by backspacing — can
+ * have its graph back instead of paying for it twice, so superseded trees are kept against
+ * the prefixes they were the graph for and `restore` looks one up. That is the §12 argument
+ * run backwards, and it is what puts the graph back under the user's fingers on `⌥⌫` without
+ * waiting for the model (DESIGN.md §11). *Prefixes* plural: a tree is kept against the one it
+ * was grown for and, if typing had steered it, the one it was last on screen for — a hop
+ * committed out of a filtered tree lands the undo on the second of those. Whether the restored
+ * graph is also *finished*, and so whether the request is saved as well, is `complete`.
  */
 import { config } from '../config.ts';
 import type { PredictedToken } from '../prediction/types.ts';
@@ -59,6 +69,16 @@ import type {
 const SIBLING_ROWS: readonly SlotRow[] = ['upper', 'lower'];
 
 const HOME_ROW: SlotRow = 'spine';
+
+/**
+ * How many superseded trees to keep against the prefixes they continue.
+ *
+ * Each is small — twelve branches and a window of tokens, with the tokens shared rather
+ * than copied — and this only has to cover the states an undo can plausibly walk back
+ * through. A miss costs a regeneration, never a wrong graph, so the bound is a memory
+ * decision and nothing more.
+ */
+const MAX_CACHED_TREES = 32;
 
 interface Branch {
   slot: Slot;
@@ -185,6 +205,14 @@ export class GraphStore {
    * merely visible; once they stop matching it is its own prefix that marks it stale.
    */
   private shown: Tree | null = null;
+  /**
+   * Trees that have been on screen, keyed by the buffer prefix each one continues.
+   *
+   * Insertion-ordered and bounded, so the oldest state falls out first. Written whenever a
+   * tree leaves the screen, read by `restore` when the buffer returns to a prefix one of
+   * them was grown for.
+   */
+  private readonly cache = new Map<string, Tree>();
   private listeners: Array<(snapshot: GraphSnapshot) => void> = [];
 
   subscribe(listener: (snapshot: GraphSnapshot) => void): void {
@@ -202,18 +230,27 @@ export class GraphStore {
    *
    * The tree being replaced stays on screen until this one has a phrase — the graph
    * does not blink empty for the duration of a request — and hands over its expansions,
-   * which any column of the new tree that continues the same prompt adopts.
+   * which any column of the new tree that continues the same prompt adopts. It is also
+   * stashed against its own prefix, so a buffer that comes back to that prefix gets it
+   * back whole rather than only its expansions (DESIGN.md §11).
    *
    * `tail` is the buffer's text after the caret, the baseline every later filter is
    * measured against.
+   *
+   * `typed` is the buffer's text past `prefix` — the fragment `healPrompt` cut off the end
+   * so the model would be sent a prompt it can tokenize. The tree opens already steered
+   * onto the real buffer rather than being marked stale for a keystroke, and everything
+   * downstream reads it as what it is: characters that are in the buffer, in real text,
+   * that no branch should offer to type again.
    */
-  open(prefix: string, tail: string, seed?: Continuation | null): void {
+  open(prefix: string, tail: string, seed?: Continuation | null, typed = ''): void {
     const outgoing = this.tree;
+    if (outgoing) this.stash(outgoing);
     if (outgoing && hasVisibleNode(outgoing)) this.shown = outgoing;
     const usable = seed && seed.prompt === prefix ? seed.tokens : [];
     this.tree = {
       prefix,
-      typed: '',
+      typed,
       tail,
       source: [...usable],
       spineSealed: false,
@@ -251,7 +288,65 @@ export class GraphStore {
   filter(bufferPrefix: string, bufferTail: string): void {
     consume(this.tree, bufferPrefix, bufferTail);
     consume(this.shown, bufferPrefix, bufferTail);
+    // Re-cut, because typing does more than hide branches: it is evidence, and the fork
+    // test reads it (`forks.ts`). A candidate the model ranked far below the offering floor
+    // stops being a guess once the user has typed into it, so the slots are re-derived from
+    // the same tokens rather than merely emptied. Nothing is requested — the window is
+    // already here, and this only asks it a better question.
+    if (this.tree) this.recut();
+    else this.notify();
+  }
+
+  /**
+   * Put the graph that accompanied `bufferPrefix` back on screen, with no request, and
+   * report whether the tree now live is valid for it.
+   *
+   * This is the undo half of DESIGN.md §11, and it rests on the same observation §12 does,
+   * pointed backwards. A tree was generated from one exact prompt and is valid for
+   * precisely that prompt, so it does not stop being valid when the buffer moves on — only
+   * when the buffer moves on *and stays there*. Coming back to that prefix makes the
+   * stashed tree exactly right again, bit for bit, so undo can be instant and the graph
+   * never blinks through a regeneration it does not need.
+   *
+   * Two ways to be already right, and both matter. There may be a stashed tree for this
+   * prefix, which is the case after a commit or a landed regeneration. Or the *live* tree
+   * may still be the one: undoing inside the debounce window means nothing was ever
+   * requested to displace it, so there is nothing stashed and nothing to do but re-measure
+   * it against the buffer it is back on.
+   *
+   * A true return says the graph is back and pressable, not that it is finished — a stashed
+   * tree can be one that was steered onto this prefix by typing rather than grown for it,
+   * and that one still owes the regeneration typing always has behind it. `complete` is the
+   * question about requests; this is the question about the screen.
+   *
+   * A false return is not a failure, just a miss — the caller regenerates, which is what it
+   * would have done anyway.
+   */
+  restore(bufferPrefix: string, bufferTail: string): boolean {
+    const cached = this.cache.get(bufferPrefix);
+
+    if (cached) {
+      // The same rule `open` follows: a tree leaving the screen is kept. Undo does not only
+      // move backwards — reversing a deletion moves the buffer forward — so the state being
+      // displaced here is one that can be returned to as well.
+      if (this.tree) this.stash(this.tree);
+      // `typed` comes back with it: the copy was filed against this prefix, so whatever
+      // split it holds between grown-for and typed-into is the split that makes it valid
+      // here, and the remainders every branch commits are measured off it.
+      this.tree = copyTree(cached, bufferTail, cached.typed);
+      // The restored tree is whole and readable, so there is nothing for a held tree to
+      // hold the screen against.
+      this.shown = null;
+    } else {
+      consume(this.tree, bufferPrefix, bufferTail);
+      consume(this.shown, bufferPrefix, bufferTail);
+    }
+
     this.notify();
+    // Only the live tree counts. A held one may well match, but nothing is generating into
+    // it any more, so reporting it as restored would leave a half-filled graph on screen
+    // with no request coming to finish it.
+    return this.tree !== null && livePrefix(this.tree) === bufferPrefix;
   }
 
   /** Drop the tree entirely. Only for an empty buffer — otherwise the graph blinks. */
@@ -289,6 +384,26 @@ export class GraphStore {
     return this.tree.windowShort;
   }
 
+  /**
+   * Whether the tree is finished *for the buffer it is on*: grown for this exact prefix, no
+   * more window to ask for, and every addressable slot resolved. False for an empty store.
+   *
+   * What a restored tree is measured against. A stashed tree is only worth as much as it
+   * had when it left the screen, and one stashed mid-stream comes back with a column still
+   * growing or a slot still `…` — nothing is generating into it any more, so the caller has
+   * to put a regeneration behind it.
+   *
+   * A steered tree is the other way of not being finished, and it is easy to miss because
+   * nothing about it is unresolved: it was grown for a shorter prefix and filtered onto this
+   * one, so the branches that stopped matching left their slots empty, and what refills those
+   * is the regeneration typing always has behind it (DESIGN.md §7). Restoring one puts the
+   * graph the user was reading back instantly, but it does not buy the request off.
+   */
+  complete(): boolean {
+    if (!this.tree || this.tree.typed !== '') return false;
+    return !this.needsMoreSpine() && this.pendingExpansions().length === 0;
+  }
+
   appendSpineToken(token: PredictedToken): void {
     if (!this.tree) return;
     this.tree.source.push(token);
@@ -318,7 +433,14 @@ export class GraphStore {
     for (let depth = 1; depth <= maxDepth; depth++) {
       for (const row of SIBLING_ROWS) {
         const branch = this.tree.branches.get(slotKey({ depth, row }));
-        if (branch?.status === 'candidate') pending.push(branch.slot);
+        if (branch?.status !== 'candidate') continue;
+        // Never spend a request on a branch the typing has already filtered off screen. It
+        // could not be shown or pressed even if it landed, and every column past the one
+        // the user has typed into is in that state — which at depth 4 is most of the grid,
+        // and requests are a serial resource (DESIGN.md §9). The branch stays in the tree:
+        // one backspace makes it reachable again, and then it is worth asking for.
+        if (!matchBranch(this.tree, branch)) continue;
+        pending.push(branch.slot);
       }
     }
     return pending;
@@ -493,6 +615,52 @@ export class GraphStore {
   }
 
   /**
+   * Keep a tree that is leaving the screen, against every buffer prefix it was the graph
+   * for — which is two of them, not one.
+   *
+   * Its own prefix is the state it was *generated* for, and undoing all the way back there
+   * wants it whole. But `prefix + typed` is the state it was last actually *on screen* for,
+   * and that is where an undo lands whenever the hop being taken back was committed out of
+   * a filtered tree — type `f`, press `⌥h` inside the debounce window, and the buffer comes
+   * back to a prefix no tree was ever generated for. Keeping only the unfiltered copy makes
+   * the graph the user was reading the one state that cannot be given back: it survives on
+   * screen for as long as `shown` happens to still hold it, and goes stale and unpressable
+   * for a round trip the moment anything has displaced it.
+   *
+   * The prefix is the whole of the identity check either way, and it is exact rather than
+   * approximate: a hit is a tree that continues precisely this prompt — steered onto it by
+   * characters that are in the buffer as real text — so the text it commits still lands
+   * bit-identically (DESIGN.md §12). That is why this needs no notion of *why* the buffer
+   * moved: an undo, a backspace and a retyped word all come back to the same key.
+   *
+   * Copies, because branches are mutated in place as expansions land and as typing filters
+   * them, and the original goes on living as `shown`. The tokens inside are immutable, so
+   * they are shared rather than cloned.
+   */
+  private stash(tree: Tree): void {
+    this.keep(tree.prefix, copyTree(tree, tree.tail, ''));
+    if (tree.typed !== '') this.keep(livePrefix(tree), copyTree(tree, tree.tail, tree.typed));
+  }
+
+  /** File one copy under one prefix, newest last, and evict down to the bound. */
+  private keep(prefix: string, copy: Tree): void {
+    if (!hasVisibleNode(copy)) return;
+    // A tree generated for this prefix beats one steered onto it — same graph, minus the
+    // slots the typing emptied — so a steered copy never displaces an exact one.
+    if (copy.typed !== '' && this.cache.get(prefix)?.typed === '') return;
+
+    // Re-inserting moves it to the back of the eviction order, which is what makes a state
+    // the user keeps returning to the last one to be dropped.
+    this.cache.delete(prefix);
+    this.cache.set(prefix, copy);
+
+    for (const key of this.cache.keys()) {
+      if (this.cache.size <= MAX_CACHED_TREES) break;
+      this.cache.delete(key);
+    }
+  }
+
+  /**
    * Re-derive every column from the tokens held so far. Cheap enough to run per streamed
    * token, which is what lets the home row paint as it arrives.
    *
@@ -513,9 +681,22 @@ export class GraphStore {
     let planted = 0;
     tree.windowShort = false;
 
+    // A re-cut can retire a branch — typing narrows which alternatives are worth a slot —
+    // and one backspace brings it straight back. Fold what this tree has already paid for
+    // into its own inherited map first, so a returning branch is adopted at its stem rather
+    // than re-requested. Same argument as `open`'s, applied to a tree replacing itself.
+    for (const [stem, expansion] of expansionsOf(tree)) tree.inherited.set(stem, expansion);
+
     while (planted < depth) {
       const tokens = tree.source.slice(start);
-      const phrase = cutPhrase(tokens, { precedingText: tree.prefix + base });
+      const phrase = cutPhrase(tokens, {
+        precedingText: tree.prefix + base,
+        // Typed characters are measured from the tree's prefix, so what this run has had
+        // typed into it is whatever is left once the columns before it are accounted for.
+        // Empty when the typing has not reached this column — or has already diverged from
+        // it, which makes the column unreachable and the question moot.
+        typed: tree.typed.startsWith(base) ? tree.typed.slice(base.length) : '',
+      });
       const settled = phrase.settled || tree.spineSealed;
 
       // Nothing readable in the window yet — not even one whole word. The column stays
@@ -646,6 +827,41 @@ function adopt(tree: Tree, slot: Slot, base: string, stem: string): Branch | nul
     // Absolute already — a promoted tail names the prompt it continues, and that prompt
     // is a fact about the model's output rather than about either tree.
     promoted: inherited.promoted,
+  };
+}
+
+/**
+ * A tree detached from the one it was copied from — safe to put away, and safe to bring
+ * back into a live store.
+ *
+ * `typed` is the caller's rather than the tree's, because a copy is filed against a prefix
+ * and `typed` is the difference between that prefix and the one the tree was grown for: `''`
+ * for a copy kept against its own prefix, and the characters typed into it for one kept
+ * against the buffer it was last steered onto. `tail` is the caller's for the same kind of
+ * reason — the baseline for measuring the next keystroke is a fact about the buffer now, not
+ * about the tree.
+ *
+ * A branch caught mid-request goes back to `candidate`. Its request belonged to the run
+ * that was cancelled when this tree left the screen, and nothing will ever deliver into a
+ * copy — so `expanding` here would be a slot pulsing `…` at a hotkey that can never fire.
+ * As a candidate it is simply owed a request again.
+ */
+function copyTree(tree: Tree, tail: string, typed: string): Tree {
+  const branches = new Map<string, Branch>();
+  for (const [key, branch] of tree.branches) {
+    branches.set(key, {
+      ...branch,
+      status: branch.status === 'expanding' ? 'candidate' : branch.status,
+    });
+  }
+
+  return {
+    ...tree,
+    typed,
+    tail,
+    source: [...tree.source],
+    branches,
+    inherited: new Map(tree.inherited),
   };
 }
 

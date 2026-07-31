@@ -19,16 +19,21 @@ export interface InputRouterEvents {
   /** `⌥`+grid key: commit the node in that slot, if a node is bound there. */
   onCommit: (code: string) => void;
   /**
-   * `⌥⌫`: remove the last commit whole, however many phrases it inserted.
+   * `⌥⌫`: reverse the user's last action, whichever kind it was — a whole commit, however
+   * many phrases it inserted, or a single typed character.
    *
-   * A hop is one decision that inserted many characters — at depth 3, three phrases of
+   * A hop is one decision that inserted many characters — at depth 4, four phrases of
    * them — so character-level undo is the wrong granularity for reversing it
-   * (DESIGN.md §11). Plain `⌫` is deliberately left alone and still deletes one
-   * character; a backspace that sometimes removes six words is a backspace you cannot
-   * trust. macOS would delete the previous word here, so this chord must be prevented
-   * whether or not there is a hop to pop.
+   * (DESIGN.md §11). Hops and typed characters still share one ordered stack, so this
+   * always removes what the user actually did last rather than the last thing of one
+   * favoured kind.
+   *
+   * Plain `⌫` is deliberately left alone and still deletes one character; a backspace that
+   * sometimes removes six words is a backspace you cannot trust. macOS would delete the
+   * previous word here, so this chord must be prevented whether or not there is anything
+   * left to undo.
    */
-  onUndoHop: () => void;
+  onUndo: () => void;
 }
 
 export class InputRouter {
@@ -40,7 +45,7 @@ export class InputRouter {
 
       if (event.code === 'Backspace') {
         event.preventDefault();
-        events.onUndoHop();
+        events.onUndo();
         return;
       }
 

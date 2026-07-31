@@ -40,8 +40,16 @@ cheap — the SVG edges that make a row's differing paths unambiguous are #7.
 Slots are positional: a key always means the same place in the grid, never a particular phrase,
 and an empty slot (`⌥,` above) stays empty rather than being back-filled.
 
-`⌥⌫` takes a whole commit back, however many phrases it inserted. Plain `⌫` still deletes one
-character.
+`⌥⌫` reverses your last action, whichever kind it was: a whole commit however many phrases it
+inserted, or a single typed character. Both go on one ordered stack, so an interleaved run of
+typing and hopping unwinds in the order you actually did it, and a hop still comes back whole
+from under text typed after it. Undoing also puts the graph that accompanied that state back
+from cache rather than regenerating it — the same argument re-rooting rests on, pointed
+backwards — so the graph is back under your fingers immediately, and pressable. Whether that
+also saves the model request depends on what was cached: a finished graph for exactly this
+prefix costs nothing, while one that was still streaming, or one typing had steered here from a
+shorter prefix, comes back pressable with a refinement running behind it. Plain `⌫` still
+deletes one character.
 
 Typing steers the graph rather than dismissing it. Type `d` and the `delayed` branch survives
 instantly, with no round trip — it still prefix-matches — while the ones that don't disappear:
@@ -61,9 +69,8 @@ path. The regeneration for the new prefix runs behind all this and swaps in when
 graph never blinks empty while a branch still matches.
 
 Running at `maxDepth: 4`; `maxDepth: 1` is the degrade-safe fallback and a one-line change — see
-`docs/DESIGN.md` §13. Not yet built: the rest of undo (#4 — one stack shared with typed
-characters, and restoring a hop's graph from cache), priority scheduling across depths (#6),
-SVG edges and hold-to-reveal (#7).
+`docs/DESIGN.md` §13. Not yet built: priority scheduling across depths (#6), SVG edges and
+hold-to-reveal (#7).
 
 ## Running it
 
@@ -169,16 +176,22 @@ src/
   prediction/
     PredictionSource.ts        the only module that knows HTTP or LM Studio exists
     types.ts                   tokens, alternatives, typed errors
+  buffer/
+    BufferStore.ts             the text, and the one ordered stack that undoes it
+    diff.ts                    what the user did to the text, worked out from the text
+    types.ts                   edits, action kinds, the text surface a store drives
   graph/
     forks.ts                   streamed tokens → one readable phrase + its branch point
-    GraphStore.ts              which node is in which slot, and what a hotkey may commit
+    GraphStore.ts              which node is in which slot, what a hotkey may commit, and
+                               the cache an undo restores a graph from
     ExpansionScheduler.ts      the serial request queue, its ordering and cancellation
     keymap.ts                  slot ↔ event.code, and the rule that a key means a place
     types.ts                   slots, node status, continuations, hops
   input/
     InputRouter.ts             keydown → intent. event.code only, always preventDefault
   ui/
-    BufferView.ts              textarea + mirror layer that renders ghost text at the caret
+    BufferView.ts              textarea + mirror layer that renders ghost text at the caret,
+                               and reports what the user did to the text
     GraphView.ts               CSS Grid of fixed slots, right of the buffer
     StatusBar.ts               latency readout and error surface
   main.ts                      wiring, and nothing else

@@ -44,8 +44,49 @@ export const config = {
   /** Greedy. Fork placement reads the distribution; sampling would hide it. */
   temperature: 0,
 
-  /** Alternatives per position — the free fork skeleton (DESIGN.md §3, §9). */
-  topLogprobs: 5,
+  /**
+   * Every other sampler, neutralised — because `temperature: 0` is not on its own enough.
+   *
+   * LM Studio applies a repetition penalty by default (1.1) and does *not* reflect it in
+   * the logprobs it reports. Measured on `llama-3.2-1b` continuing `"Hello wor"`, the
+   * server served `" What"` at logprob -2.56 while listing `" I"` at -0.95 in that same
+   * position's own `top_logprobs`; sending `repeat_penalty: 1` makes it serve `" I"`.
+   *
+   * That breaks two things at once, and neither of them looks like a bug. The home row is
+   * *defined* as the model's most likely continuation (DESIGN.md §10), and a penalty steers
+   * it off that wherever a word repeats — which, in a continuation of the user's own prose,
+   * is constantly. And fork detection compares the taken token's probability against
+   * un-penalised alternatives, so at exactly those positions it reads an uncertainty the
+   * model never had and branches on the discrepancy.
+   *
+   * Samplers are not prompt content, so none of this perturbs the prefix or costs a cache
+   * hit. Re-check after an LM Studio upgrade: the defaults are theirs, not ours, and the
+   * failure is silent in both directions.
+   */
+  samplers: {
+    repeat_penalty: 1,
+    presence_penalty: 0,
+    frequency_penalty: 0,
+    top_p: 1,
+    min_p: 0,
+    top_k: -1,
+  },
+
+  /**
+   * Alternatives per position — the free fork skeleton (DESIGN.md §3, §9).
+   *
+   * 20, which is LM Studio's hard ceiling (`21` errors with `'top_logprobs' must be an
+   * integer between 0 and 20`). Far more than the two the grid can show, and that is the
+   * point: the extra ranks are not there to be *offered*, they are there to be *matched*.
+   * A word the user is typing has to be somewhere in this list or typing cannot steer the
+   * tree onto it at all — and it sits much further down than a fork's own runners-up.
+   * Measured after `"Hello"`: `","` is rank 1 at 0.38, and `" world"` is rank 9 at 0.014.
+   * At 5, typing `wor` filtered the graph to nothing.
+   *
+   * Costs no latency — it is the same request, and the tail is discarded unless typing
+   * reaches for it.
+   */
+  topLogprobs: 20,
 
   /**
    * Idle time after a keystroke before a request goes out. Typing filters the live
@@ -88,6 +129,23 @@ export const config = {
    * and a hotkey on a phrase nobody wants.
    */
   minAlternativeProbability: 0.05,
+
+  /**
+   * The same floor, for a candidate the user has already started typing.
+   *
+   * Two different questions, so two different thresholds. Unprompted, offering a 1%
+   * continuation spends a hotkey and a request on a phrase nobody asked for, and 0.05 is
+   * the guard against that. But once `wor` is in the buffer, `" world"` at 0.014 is not a
+   * guess about what the user wants — it is a *confirmation*, and the model's prior
+   * ranking has been superseded by evidence. Holding it to the unprompted floor would
+   * refuse to complete the word the user is visibly typing, which is the one thing typing
+   * ought to be able to steer.
+   *
+   * Low rather than zero: consistency with the typed characters is doing the filtering
+   * here, and it is a far sharper instrument than probability. This only keeps outright
+   * numerical noise out of a slot.
+   */
+  minTypedAlternativeProbability: 0.001,
 
   /**
    * Words per node, at most. A hop that commits a whole clause undermines the

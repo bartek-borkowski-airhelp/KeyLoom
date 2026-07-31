@@ -4,11 +4,19 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project status
 
-Greenfield. As of 2026-07-31 the repo contains no application code — only this file and
-`docs/DESIGN.md`. The design is settled (see `docs/DESIGN.md` for decisions and rejected
-alternatives); the app has not been scaffolded yet.
+Milestone 1 is in (issue #1): Vite + TS scaffolded, and the buffer streams a live continuation
+as inline ghost text. `PredictionSource` is real and the assistant-prefill contract below is
+verified from inside the app. There is no graph, no hotkey grid and no expansion scheduler yet
+— the modules described under "Architecture" are the target shape, not the current one.
 
-Do not infer build/test commands from this file until `package.json` exists.
+```bash
+npm run dev        # Vite on :5173
+npm run app        # opens it chromeless in Chrome
+npm run typecheck  # tsc --noEmit
+npm run build      # typecheck + bundle
+```
+
+No test runner yet. `README.md` covers running it end to end.
 
 ## What KeyLoom is
 

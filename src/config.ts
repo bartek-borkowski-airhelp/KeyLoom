@@ -193,4 +193,23 @@ export const config = {
    * the ceiling is exactly what it was before deeper columns existed.
    */
   maxSpineExtensions: 2,
+
+  /**
+   * Artificial delay in front of every request, in milliseconds. Zero in normal use.
+   *
+   * A development instrument, and the one this project actually needs, because the property
+   * being checked is invisible at the speed the backend really runs: at ~47 ms a request the
+   * whole grid lands inside one blink, so an ordering that spent the first five requests on
+   * column 4 would look identical to one that spent them on column 1. Turned up to a few
+   * hundred milliseconds, the queue's priorities are legible as they happen — hotkeys light
+   * shallowest-first, the graph stays pressable throughout, and typing still cancels
+   * instantly (DESIGN.md §9).
+   *
+   * Set it live from devtools rather than editing this file:
+   *
+   *   keyloom.config.slowRequestMs = 400
+   *
+   * Typed `number` rather than the literal `0` precisely so that stays honest.
+   */
+  slowRequestMs: 0 as number,
 } as const;

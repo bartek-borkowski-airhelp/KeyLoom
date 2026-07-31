@@ -15,13 +15,17 @@
  *
  * The grid runs to `config.maxDepth` columns, so a keypress commits a whole path — see
  * `GraphStore` for what a column means. `maxDepth: 1` remains the degrade-safe
- * configuration and a one-line change back (DESIGN.md §13). Still to come: priority
- * scheduling across depths (#6) and SVG edges with modifier-hold disclosure (#7).
+ * configuration and a one-line change back (DESIGN.md §13). Still to come: SVG edges with
+ * modifier-hold disclosure (#7).
  */
 import './style.css';
 import { BufferStore } from './buffer/BufferStore.ts';
 import { config } from './config.ts';
-import { ExpansionScheduler, type SpineReport } from './graph/ExpansionScheduler.ts';
+import {
+  ExpansionScheduler,
+  type SpineReport,
+  type TreeReport,
+} from './graph/ExpansionScheduler.ts';
 import { GraphStore } from './graph/GraphStore.ts';
 import { clampDepth, glyphForCode } from './graph/keymap.ts';
 import type { GraphSnapshot } from './graph/types.ts';
@@ -64,6 +68,16 @@ let debounceTimer: number | undefined;
  * written on success, never at dispatch.
  */
 let lastPrompt = '';
+/**
+ * What set the current run going, and what first paint cost it.
+ *
+ * Both are for the tree report, which lands after the run is over and would otherwise have
+ * nothing to say about how it started. Which is the interesting part: "a commit took 280 ms
+ * to fill the grid" is the §9 claim being tested, and "a keystroke did" is not the same
+ * measurement at all.
+ */
+let origin = 'typing';
+let firstPaint = '';
 
 // The view is the store's text surface: it reports what the user did, the store keeps the
 // ordered history of it. Both callbacks fire on user events, so neither runs before the
@@ -77,6 +91,7 @@ const graphView = new GraphView(workbench, clampDepth(config.maxDepth));
 
 const scheduler = new ExpansionScheduler(source, graph, {
   onSpine: (report) => reportSpine(report),
+  onSettled: (report) => reportTree(report),
   onError: (error) => reportError(error),
 });
 
@@ -138,6 +153,7 @@ function commit(code: string): void {
   // the committed phrase, from a prompt that is now the buffer itself, bit-identically —
   // so they are still exactly valid and the new spine costs no request at all
   // (DESIGN.md §12).
+  origin = 'commit';
   scheduler.run(buffer.prefix, buffer.tail, hop.promoted);
 }
 
@@ -188,11 +204,12 @@ function undo(): void {
     'idle',
     restored ? `${undone} — graph restored, refining behind it.` : `${undone} — regenerating.`,
   );
-  schedule(buffer.prefix);
+  schedule(buffer.prefix, 'undo');
 }
 
-function schedule(prefix: string): void {
+function schedule(prefix: string, cause = 'typing'): void {
   window.clearTimeout(debounceTimer);
+  origin = cause;
   // The buffer moved, so anything in flight is continuing a prefix that no longer
   // exists. Requests are serialized, so leaving it to finish costs more than its own
   // slot — it delays every live request queued behind it, and a run that got as far as
@@ -239,8 +256,16 @@ function schedule(prefix: string): void {
   }, config.debounceMs);
 }
 
+/**
+ * Say what first paint cost, and keep the phrase for the tree report to build on.
+ *
+ * First paint and the finished tree are two different measurements of the same run — the
+ * one the user feels immediately and the one the §9 budget is about — so they share a line
+ * rather than overwriting each other.
+ */
 function reportSpine(report: SpineReport): void {
   const prefix = graph.prefix ?? '';
+  firstPaint = '';
 
   if (report.servedModel !== config.model) {
     // LM Studio substitutes the loaded model rather than erroring. Silently swapping a
@@ -254,9 +279,10 @@ function reportSpine(report: SpineReport): void {
     return;
   }
 
-  if (report.requests === 0) {
+  if (!report.requested) {
     // The §12 payoff, on screen: a commit that cost nothing to follow up.
-    status.set('ok', 'Re-rooted — spine promoted, no request');
+    firstPaint = 'Re-rooted — spine promoted, no request';
+    status.set('ok', firstPaint);
     status.clearLatency();
     return;
   }
@@ -265,11 +291,51 @@ function reportSpine(report: SpineReport): void {
   lastPrompt = prefix;
 
   const generationMs = Math.max(report.totalMs - report.ttftMs, 1);
-  status.set(
-    'ok',
-    report.reRooted ? 'Re-rooted — window extended' : warm ? 'Warm (prefix cache hit)' : 'Cold',
-  );
+  firstPaint = report.reRooted
+    ? 'Re-rooted — window extended'
+    : warm
+      ? 'Warm (prefix cache hit)'
+      : 'Cold';
+  status.set('ok', firstPaint);
   status.showLatency(report.ttftMs, (report.tokens / generationMs) * 1000, warm);
+}
+
+/**
+ * Report the finished tree — the §9 budget, measured.
+ *
+ * The claim progressive expansion rests on is that a dozen serialized requests complete
+ * inside the 300–500 ms the user spends reading the grid (§8), and that they arrive in an
+ * order where the earliest ones are the ones being read. Neither half is self-evident, and
+ * both stop being true quietly — a slower model, a deeper grid, an ordering regression —
+ * so the timeline goes to the console every run rather than to a profiling pass that never
+ * happens. Each entry is one request landing: when, what it bought, and how many slots were
+ * pressable once it had.
+ *
+ * On screen it is one clause appended to what first paint said, because the two together
+ * are the sentence: *warm, and the whole grid nine slots deep by 280 ms*.
+ */
+function reportTree(report: TreeReport): void {
+  // A run that spent nothing has nothing to measure, and there are a great many of them:
+  // every keystroke inside a word finishes a tree that was already finished. Reporting
+  // those would bury the runs that did work in a log of runs that didn't, and would talk
+  // over whatever the last real event — a re-root, an undo — put on screen.
+  if (report.requests === 0) return;
+
+  const totalMs = Math.round(report.totalMs);
+  const timeline = report.timeline
+    .map((step) => `${Math.round(step.at)}ms ${step.bought} (${step.live})`)
+    .join(' · ');
+  console.info(
+    `[keyloom] tree after ${origin} — ${totalMs} ms, ${report.requests} requests, ` +
+      `${report.live}/${report.slots} slots live${timeline === '' ? '' : ` | ${timeline}`}`,
+  );
+
+  // Never over an error. A tree that settled after the server answered with the wrong model
+  // did settle, and reporting it would replace the one message that explains the graph.
+  if (status.tone === 'error') return;
+
+  const summary = `tree in ${totalMs} ms · ${report.requests} req · ${report.live}/${report.slots} live`;
+  status.set('ok', firstPaint === '' ? summary : `${firstPaint} · ${summary}`);
 }
 
 function reportError(error: unknown): void {
@@ -289,8 +355,11 @@ function reportError(error: unknown): void {
   }
 }
 
-// Inspection handle. Handy for checking fork placement and slot assignment from
-// devtools without instrumenting the UI.
+// Inspection handle. Handy for checking fork placement and slot assignment from devtools
+// without instrumenting the UI — and for slowing the backend down on purpose, which is the
+// only way to watch the scheduler's ordering on a machine where the real one answers in
+// 47 ms: set `keyloom.config.slowRequestMs = 400` and every request lands where the eye can
+// follow it, hotkeys lighting shallowest-first while the graph stays pressable throughout.
 Object.defineProperty(window, 'keyloom', {
   value: {
     config,

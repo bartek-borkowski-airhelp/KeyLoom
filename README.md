@@ -68,9 +68,15 @@ instantly, with no round trip — it still prefix-matches — while the ones tha
 path. The regeneration for the new prefix runs behind all this and swaps in when it lands, so the
 graph never blinks empty while a branch still matches.
 
+The grid fills in priority order rather than all at once: the window request paints the home
+row, then each off-row slot lights the moment its own phrase lands, shallowest column first.
+Cold, that is 8 serialized requests and ~1.2 s to fill, with the first four slots pressable at
+~240 ms — nothing ever waits for the finished tree. Every run prints its own timeline to the
+console, and `keyloom.config.slowRequestMs = 400` slows the backend on purpose so the order is
+visible.
+
 Running at `maxDepth: 4`; `maxDepth: 1` is the degrade-safe fallback and a one-line change — see
-`docs/DESIGN.md` §13. Not yet built: priority scheduling across depths (#6), SVG edges and
-hold-to-reveal (#7).
+`docs/DESIGN.md` §13. Not yet built: SVG edges and hold-to-reveal (#7).
 
 ## Running it
 

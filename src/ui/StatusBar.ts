@@ -32,6 +32,17 @@ export class StatusBar {
     this.set('idle', 'Ready');
   }
 
+  /**
+   * What is currently being said, so a caller can decide not to talk over it.
+   *
+   * An error is the one tone worth protecting: the progress reports that follow it are
+   * routine, and one of them landing a frame later would replace "the server answered with
+   * the wrong model" with a latency figure measured against that very wrong model.
+   */
+  get tone(): StatusTone {
+    return (this.el.dataset['tone'] as StatusTone | undefined) ?? 'idle';
+  }
+
   set(tone: StatusTone, message: string, hint?: string): void {
     this.el.dataset['tone'] = tone;
     this.message.textContent = message;

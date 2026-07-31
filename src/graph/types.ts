@@ -72,6 +72,23 @@ export interface GraphNode {
   glyph: string;
 }
 
+/**
+ * A branch still waiting for the request that turns its opening token into a readable
+ * phrase — one unit of work for the scheduler, with what it needs to price it.
+ *
+ * The stem travels with the slot rather than being looked up again, because it is the
+ * branch's identity: a re-cut can retire a branch and put a different one in the same slot
+ * while a request is in flight, and the reply is matched against the stem it was asked for
+ * (DESIGN.md §9).
+ */
+export interface PendingExpansion {
+  slot: Slot;
+  /** The absolute prompt this branch's phrase continues. */
+  stem: string;
+  /** What the model gave this branch's opening token at the fork it came from. */
+  probability: number;
+}
+
 export interface GraphSnapshot {
   /**
    * The buffer prefix these nodes continue. Nodes are only valid for this prefix.

@@ -84,6 +84,11 @@ export class PredictionSource {
     const { signal, onChunk } = options;
     const start = performance.now();
 
+    // Before the clock is read anywhere else, so a slowed request is slow the way a slow
+    // backend is slow: it shows up in TTFT, it holds the one serial slot, and it aborts
+    // when the buffer moves. See `config.slowRequestMs` — zero in normal use.
+    if (config.slowRequestMs > 0) await stall(config.slowRequestMs, signal);
+
     const response = await this.post(buffer, options, signal);
     const reader = response.body?.getReader();
     if (!reader) {
@@ -295,6 +300,34 @@ async function* readSse(
     if (signal?.aborted) await reader.cancel().catch(() => {});
     reader.releaseLock();
   }
+}
+
+/**
+ * Wait, abortably — the delay `config.slowRequestMs` asks for.
+ *
+ * Rejecting on abort rather than resolving matters: a stalled request that resolved after
+ * the buffer had moved would go on to post a prompt nobody is waiting for, and take the
+ * serial slot from the request that replaced it. Rejecting puts it on the same path every
+ * other cancellation takes.
+ */
+function stall(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const aborted = (): DOMException => new DOMException('Aborted', 'AbortError');
+    if (signal?.aborted) {
+      reject(aborted());
+      return;
+    }
+
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(aborted());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 function isAbort(error: unknown): boolean {

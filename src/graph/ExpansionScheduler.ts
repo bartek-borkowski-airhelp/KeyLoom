@@ -59,19 +59,23 @@ export class ExpansionScheduler {
   /**
    * Grow a tree for `prefix`, superseding anything in flight.
    *
-   * `promoted` is a tail carried over from a commit. When it is present the tree
+   * `tail` is the buffer's text after the caret. The store keeps it as the baseline for
+   * telling typed characters from a caret moved over text that was already there.
+   *
+   * `promoted` is a tail carried over from a commit — an unrelated sense of the word,
+   * and a stream of tokens rather than buffer text. When it is present the tree
    * re-roots: the tokens it holds were generated from a prompt that is now the buffer
    * itself, bit-identically, so they are still exactly valid and the spine costs
    * nothing. Only the newly exposed frontier is requested (DESIGN.md §12).
    */
-  run(prefix: string, promoted?: Continuation | null): void {
+  run(prefix: string, tail: string, promoted?: Continuation | null): void {
     this.cancel();
     const generation = ++this.generation;
     const controller = new AbortController();
     this.controller = controller;
     const live = (): boolean => this.generation === generation && !controller.signal.aborted;
 
-    this.graph.open(prefix, promoted);
+    this.graph.open(prefix, tail, promoted);
     void this.grow(controller.signal, live);
   }
 

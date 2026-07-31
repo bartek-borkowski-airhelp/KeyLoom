@@ -57,6 +57,19 @@ export class BufferView {
     return this.textarea.value.slice(0, this.caret);
   }
 
+  /**
+   * Text after the caret.
+   *
+   * Typing at the caret leaves it untouched, and nothing else does: a caret move, a
+   * deletion, an edit behind the caret all change it. That is what tells forward typing
+   * apart from a caret that merely walked over text which was already there — the two
+   * are indistinguishable from `prefix` alone, and the graph has to know the difference
+   * before it treats characters as typed into a tree.
+   */
+  get tail(): string {
+    return this.textarea.value.slice(this.caret);
+  }
+
   /** Replace the ghost continuation. Pass `''` to clear it. */
   setGhost(ghost: string): void {
     if (ghost === this.ghost) return;

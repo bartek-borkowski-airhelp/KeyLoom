@@ -69,6 +69,16 @@ interface Tree {
    * the run that was filling it.
    */
   typed: string;
+  /**
+   * The buffer's text after the caret, as of the last time `typed` was measured.
+   *
+   * Only what the user types is allowed into `typed`, and the caret prefix alone cannot
+   * say whether it was typed: moving the caret right over text that was already there
+   * extends the prefix exactly as typing does. The text after the caret is what
+   * separates them — typing at the caret leaves it alone, and every other kind of edit
+   * or caret move disturbs it.
+   */
+  tail: string;
   /** The greedy path continuing `prefix`. Grows as the stream arrives. */
   source: PredictedToken[];
   /** True once the scheduler has stopped extending the window. */
@@ -111,13 +121,17 @@ export class GraphStore {
    *
    * The tree being replaced stays on screen until this one has a phrase — the graph
    * does not blink empty for the duration of a request.
+   *
+   * `tail` is the buffer's text after the caret, the baseline every later filter is
+   * measured against.
    */
-  open(prefix: string, seed?: Continuation | null): void {
+  open(prefix: string, tail: string, seed?: Continuation | null): void {
     if (this.tree && hasVisibleNode(this.tree)) this.shown = this.tree;
     const usable = seed && seed.prompt === prefix ? seed.tokens : [];
     this.tree = {
       prefix,
       typed: '',
+      tail,
       source: [...usable],
       spineSealed: false,
       lead: '',
@@ -136,14 +150,20 @@ export class GraphStore {
    * commits only `elayed…`; branches that no longer match vanish, leaving their slots
    * empty — never back-filled, because a key means a place (DESIGN.md §10).
    *
-   * A buffer that is *not* an extension of the tree's prefix — a deletion, a caret
-   * jump, an edit behind the caret — cannot be filtered onto at all. The offset resets,
+   * Anything that is not the user typing forward at the caret — a deletion, a caret
+   * move, an edit behind the caret — cannot be filtered onto at all. The offset resets,
    * so the tree renders whole again and its own prefix marks it stale. That is also
    * what makes backspacing restore branches the previous keystroke filtered away.
+   *
+   * Which is why this takes the text after the caret as well as the text before it. A
+   * caret walking right over text that is already in the buffer extends the prefix
+   * character by character exactly as typing does, and reading it as typing would let
+   * a branch be pressed for a remainder the user never typed — splicing the rest of the
+   * phrase in front of the text that filtered it.
    */
-  filter(bufferPrefix: string): void {
-    consume(this.tree, bufferPrefix);
-    consume(this.shown, bufferPrefix);
+  filter(bufferPrefix: string, bufferTail: string): void {
+    consume(this.tree, bufferPrefix, bufferTail);
+    consume(this.shown, bufferPrefix, bufferTail);
     this.notify();
   }
 
@@ -343,11 +363,14 @@ export class GraphStore {
 
   /**
    * Which tree renders: the live one as soon as it has something readable, and the one
-   * it replaced until then. Sealing counts as having arrived even with nothing to
-   * show — a stream that returned no phrase is an empty graph, and so is a tree the
-   * typed text has filtered down to nothing, which is the case where the graph is
-   * *supposed* to clear and wait for the regeneration rather than show text that no
-   * longer continues the buffer.
+   * it replaced until then.
+   *
+   * Emptiness is what decides it, and arriving is not the same as having something to
+   * show. A tree that sealed on a stream that returned no phrase, and a tree the typing
+   * has filtered down to nothing, are both an empty graph — and neither is a reason to
+   * take a readable one off the screen while the user is mid-keystroke, since the tree
+   * being held has been filtered by the same typed characters and whatever survived in
+   * it still continues the buffer. The graph clears only when both are empty.
    *
    * Rendering and `commit` both read this, and that is the point: one tree is on
    * screen, so exactly one tree can be pressed. Whether it may be pressed is still the
@@ -357,7 +380,7 @@ export class GraphStore {
   private visible(): Tree | null {
     const tree = this.tree;
     if (!tree) return null;
-    if (hasVisibleNode(tree) || tree.spineSealed) return tree;
+    if (hasVisibleNode(tree)) return tree;
     // Only worth holding while it still has something to hold the screen *with*. A
     // held tree the typing has emptied is not better than the empty one replacing it,
     // and preferring it would report a prefix the buffer has moved past for a graph
@@ -429,13 +452,21 @@ function livePrefix(tree: Tree): string {
 /**
  * Record how much of `bufferPrefix` this tree has had typed into it.
  *
- * Only an extension of the tree's own prefix can be filtered — anything else is not a
- * continuation of it at all, and resetting the offset there is what makes the tree
- * render whole again rather than showing remainders of a match that no longer holds.
+ * Two conditions, and both are needed. The buffer must extend the tree's own prefix —
+ * anything else is not a continuation of it at all. And the text after the caret must
+ * be the same text as when the offset was last measured, because that is the only thing
+ * that distinguishes characters the user typed from characters the caret merely moved
+ * across. Failing either, the offset resets and the tree renders whole again rather than
+ * showing remainders of a match that no longer holds.
+ *
+ * The baseline moves either way: `typed` always means "typed since the caret last
+ * moved", so a tree steered onto a new caret position starts counting again from there.
  */
-function consume(tree: Tree | null, bufferPrefix: string): void {
+function consume(tree: Tree | null, bufferPrefix: string, bufferTail: string): void {
   if (!tree) return;
-  tree.typed = bufferPrefix.startsWith(tree.prefix) ? bufferPrefix.slice(tree.prefix.length) : '';
+  const typedForward = bufferTail === tree.tail && bufferPrefix.startsWith(tree.prefix);
+  tree.typed = typedForward ? bufferPrefix.slice(tree.prefix.length) : '';
+  tree.tail = bufferTail;
 }
 
 /** What a branch still offers once the typed prefix is taken off its front. */

@@ -121,7 +121,7 @@ function commit(code: string): void {
   // the committed phrase, from a prompt that is now the buffer itself, bit-identically —
   // so they are still exactly valid and the new spine costs no request at all
   // (DESIGN.md §12).
-  scheduler.run(view.prefix, hop.promoted);
+  scheduler.run(view.prefix, view.tail, hop.promoted);
 }
 
 function schedule(prefix: string): void {
@@ -150,8 +150,12 @@ function schedule(prefix: string): void {
   // Regeneration still runs, behind it. It is debounced so that outrunning the model
   // costs nothing but filtering, and it swaps in only once it has a phrase to show, so
   // nothing under the user's fingers moves while it is in flight.
-  graph.filter(prefix);
-  debounceTimer = window.setTimeout(() => scheduler.run(prefix), config.debounceMs);
+  graph.filter(prefix, view.tail);
+  // The tail is read again when the timer fires: a forward delete changes it without
+  // touching the prefix, so it never announced itself here, and the tree has to open on
+  // the buffer as it actually is or its first filter measures against a baseline the
+  // buffer has already left.
+  debounceTimer = window.setTimeout(() => scheduler.run(prefix, view.tail), config.debounceMs);
 }
 
 function reportSpine(report: SpineReport): void {

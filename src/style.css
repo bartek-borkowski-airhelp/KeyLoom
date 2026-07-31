@@ -10,7 +10,8 @@
 
   --buffer-font: 17px/1.7 ui-monospace, "SF Mono", Menlo, monospace;
   /* One hop's phrase is at most `maxPhraseWords` words, which wraps to two or three
-     lines here. Every column is this wide, whatever the depth. */
+     lines here. Every column is this wide, whatever the depth — or, on a window too
+     narrow for that, equally narrower. See `.graph`. */
   --slot-width: 11.5rem;
 }
 
@@ -137,11 +138,18 @@ kbd {
 
    A column is one hop, and a cell shows one hop's phrase, so the columns are equal
    width and stay that way as depth changes: a slot is a place, and places don't
-   resize under your fingers. */
+   resize under your fingers.
+
+   `--slot-width` is therefore a cap rather than a fixed size. Four fixed columns give
+   the grid a min-content width the workbench cannot shrink below — around 1135px once
+   the buffer's own minimum and the page padding are counted — and under that the graph
+   runs off the side of the page and scrolls the whole document. A slot narrower than it
+   would like is legible; a slot the user has to scroll sideways to reach is not a
+   position on the keyboard any more. All four shrink together, so they stay equal. */
 
 .graph {
   display: grid;
-  grid-template-columns: repeat(var(--graph-depth, 1), var(--slot-width));
+  grid-template-columns: repeat(var(--graph-depth, 1), minmax(0, var(--slot-width)));
   gap: 0.55rem;
   transition: opacity 120ms ease-out;
 }

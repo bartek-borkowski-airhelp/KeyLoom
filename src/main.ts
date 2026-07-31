@@ -102,10 +102,12 @@ function commit(code: string): void {
   const hop = graph.commit(code, view.prefix);
   if (!hop) {
     // Say which of the two refusals it was: an empty or still-expanding slot, or a
-    // tree that belongs to a prefix the buffer has since moved past.
+    // tree that belongs to a prefix the buffer has since moved past. The question is
+    // about what is *on screen*, so it asks the snapshot — the graph the user is
+    // reading outlives its replacement's first frames.
     status.set(
       'idle',
-      graph.prefix !== view.prefix
+      graph.snapshot().prefix !== view.prefix
         ? 'Regenerating — the graph on screen is superseded.'
         : `Nothing bound to ⌥${glyphForCode(code)} yet.`,
     );
@@ -124,9 +126,14 @@ function commit(code: string): void {
 
 function schedule(prefix: string): void {
   window.clearTimeout(debounceTimer);
+  // The buffer moved, so anything in flight is continuing a prefix that no longer
+  // exists. Requests are serialized, so leaving it to finish costs more than its own
+  // slot — it delays every live request queued behind it, and a run that got as far as
+  // its branch expansions has several of those (DESIGN.md §9). Clearing the timer alone
+  // only stops the run that hadn't started.
+  scheduler.cancel();
 
   if (prefix.trim().length === 0) {
-    scheduler.cancel();
     graph.clear();
     view.setGhost('');
     status.set('idle', 'Ready');
@@ -176,7 +183,11 @@ function reportSpine(report: SpineReport): void {
 }
 
 function reportError(error: unknown): void {
-  view.setGhost('');
+  // Any stage can fail, including a branch expansion that runs after a good spine is
+  // already readable. Repaint from the store rather than blanking the ghost: what the
+  // store holds is still exactly what the user may commit, and clearing it would take a
+  // valid continuation off the caret while the store went on offering it.
+  paint();
   status.clearLatency();
 
   if (error instanceof PredictionError) {

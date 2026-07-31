@@ -66,6 +66,16 @@ interface Tree {
 
 export class GraphStore {
   private tree: Tree | null = null;
+  /**
+   * The tree the live one is replacing, kept only for as long as it is the best thing
+   * to render.
+   *
+   * A new tree starts with nothing in it, and painting that emptiness is exactly the
+   * passive-autocomplete flicker the project exists to replace (DESIGN.md §7) — so the
+   * previous tree is held here and goes on being rendered, marked stale by its own
+   * prefix and with its hotkeys refused, until the replacement has a phrase to show.
+   */
+  private shown: Tree | null = null;
   private listeners: Array<(snapshot: GraphSnapshot) => void> = [];
 
   subscribe(listener: (snapshot: GraphSnapshot) => void): void {
@@ -80,8 +90,12 @@ export class GraphStore {
    * the committed phrase, which continue `prefix` bit-identically and so are still
    * exactly valid (DESIGN.md §12). Passing them means the spine paints with no
    * request at all.
+   *
+   * The tree being replaced stays on screen until this one has a phrase — the graph
+   * does not blink empty for the duration of a request.
    */
   open(prefix: string, seed?: Continuation | null): void {
+    if (this.tree && hasPhrase(this.tree)) this.shown = this.tree;
     const usable = seed && seed.prompt === prefix ? seed.tokens : [];
     this.tree = {
       prefix,
@@ -97,6 +111,7 @@ export class GraphStore {
   /** Drop the tree entirely. Only for an empty buffer — otherwise the graph blinks. */
   clear(): void {
     this.tree = null;
+    this.shown = null;
     this.notify();
   }
 
@@ -197,6 +212,18 @@ export class GraphStore {
       maxWords: Math.max(1, config.maxPhraseWords - spent),
     });
 
+    // An expansion that yielded no phrase leaves nothing but the opening token, which
+    // is a subword fragment as often as not (`bec`). Lighting the hotkey on that would
+    // put a fragment in the slot and commit one into the buffer, so the slot goes back
+    // to `…` instead: a missed branch is invisible, a fragment label is a broken
+    // instrument (DESIGN.md §3). Happens when the window closed — on EOS or a token
+    // budget spent on a digit or URL run — without ever reaching a word boundary.
+    if (phrase.text === '') {
+      branch.status = 'candidate';
+      this.notify();
+      return;
+    }
+
     branch.text = opening + phrase.text;
     branch.status = 'ready';
     branch.promoted = promote(
@@ -235,7 +262,7 @@ export class GraphStore {
   }
 
   snapshot(): GraphSnapshot {
-    const tree = this.tree;
+    const tree = this.visible();
     if (!tree) {
       return { prefix: '', depth: config.maxDepth, nodes: [], ghost: '', empty: true };
     }
@@ -262,6 +289,24 @@ export class GraphStore {
   /** True if this tree was promoted from a commit rather than requested. */
   get reRooted(): boolean {
     return this.tree?.reRooted ?? false;
+  }
+
+  /**
+   * Which tree renders: the live one as soon as it has a phrase, and the one it
+   * replaced until then. Sealing counts as having arrived even with nothing to show —
+   * a stream that returned no phrase is an empty graph, not a reason to keep showing
+   * a prefix the buffer has moved past.
+   *
+   * Only rendering reads this. A hotkey resolves against the live tree, so holding a
+   * superseded one on screen cannot make it pressable: it is painted stale, because its
+   * own prefix is what the renderer compares, and `commit` refuses it for the same
+   * reason.
+   */
+  private visible(): Tree | null {
+    const tree = this.tree;
+    if (!tree) return null;
+    if (hasPhrase(tree) || tree.spineSealed) return tree;
+    return this.shown ?? tree;
   }
 
   /**
@@ -318,6 +363,11 @@ export class GraphStore {
     const snapshot = this.snapshot();
     for (const listener of this.listeners) listener(snapshot);
   }
+}
+
+/** Whether this tree has anything readable on screen yet. */
+function hasPhrase(tree: Tree): boolean {
+  return (tree.branches.get(slotKey(SPINE))?.text ?? '') !== '';
 }
 
 function setBranch(tree: Tree, branch: Branch): void {

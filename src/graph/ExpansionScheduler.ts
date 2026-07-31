@@ -93,11 +93,22 @@ export class ExpansionScheduler {
         if (prompt === null) continue;
 
         this.graph.markExpanding(slot);
-        const result = await this.source.predict(prompt, { signal });
-        if (!live()) return;
+        try {
+          const result = await this.source.predict(prompt, { signal });
+          if (!live()) return;
 
-        if (result.tokens.length === 0) this.graph.failExpansion(slot);
-        else this.graph.resolveExpansion(slot, { prompt, tokens: result.tokens });
+          if (result.tokens.length === 0) this.graph.failExpansion(slot);
+          else this.graph.resolveExpansion(slot, { prompt, tokens: result.tokens });
+        } catch (error) {
+          if (!live()) return;
+          // One runner-up's request failing says nothing about the next one's, and it
+          // says nothing about the spine, which is already on screen. Unwinding here
+          // would leave this slot stuck `expanding` — pulsing `…` at a hotkey that can
+          // never fire — and abandon the rest of the frontier. Hand the slot back and
+          // carry on down it.
+          this.graph.failExpansion(slot);
+          this.events.onError?.(error);
+        }
       }
 
       if (live()) this.events.onSettled?.();

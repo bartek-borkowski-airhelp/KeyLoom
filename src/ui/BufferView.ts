@@ -70,12 +70,21 @@ export class BufferView {
 
   private sync(): void {
     const prefix = this.prefix;
+    const changed = prefix !== this.lastPrefix;
+
+    // A ghost is only valid at the caret it was generated for. Typing forward keeps
+    // it contiguous, so it survives — blanking on every keystroke is the flicker the
+    // design rejects (DESIGN.md §7). Anything else — a caret jump, a deletion, an
+    // edit behind the caret — would splice the old continuation into the middle of
+    // the sentence, so drop it and wait for the replacement to stream in.
+    if (changed && !prefix.startsWith(this.lastPrefix)) this.ghost = '';
+
     this.render();
 
     // Only announce real changes. `keyup`/`click`/`selectionchange` all fire for
     // things that leave the prefix alone (a bare shift, a click that doesn't move
     // the caret), and each announcement aborts the live request.
-    if (prefix === this.lastPrefix) return;
+    if (!changed) return;
     this.lastPrefix = prefix;
     this.events.onPrefixChange(prefix);
   }

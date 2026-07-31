@@ -36,7 +36,11 @@ let lastTokens: PredictedToken[] = [];
 
 let inFlight: AbortController | null = null;
 let debounceTimer: number | undefined;
-/** The prefix of the previous request — used to tell a warm hop from a cold one. */
+/**
+ * The prefix of the last request that actually reached the model — used to tell a
+ * warm hop from a cold one. Only a completed request prefills the KV cache, so this
+ * is written on success, never at dispatch.
+ */
 let lastPrompt = '';
 
 const view = new BufferView(root, {
@@ -68,7 +72,6 @@ async function predict(prefix: string): Promise<void> {
   // A prompt that extends the previous one leaves the KV cache prefix intact, so
   // this hop should land in the warm band. Typing mid-buffer or deleting won't.
   const warm = lastPrompt !== '' && prefix.startsWith(lastPrompt);
-  lastPrompt = prefix;
 
   status.set('busy', 'Predicting…');
   // The previous ghost is deliberately left on screen until the first token of the
@@ -87,6 +90,13 @@ async function predict(prefix: string): Promise<void> {
 
     if (controller.signal.aborted) return;
 
+    // The ghost was built up by `onChunk`, but a stream can finish having emitted
+    // no content at all (an immediate EOS, or a body carrying only `[DONE]`).
+    // Without this the previous prefix's ghost would survive a successful empty
+    // response and read as a fresh suggestion for text the model never proposed.
+    view.setGhost(result.text);
+
+    lastPrompt = prefix;
     lastTokens = result.tokens;
 
     const tokensPerSecond = result.tokens.length / Math.max(result.totalMs - result.ttftMs, 1) * 1000;

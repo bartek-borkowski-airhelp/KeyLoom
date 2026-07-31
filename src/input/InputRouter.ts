@@ -18,6 +18,17 @@ import { slotForCode } from '../graph/keymap.ts';
 export interface InputRouterEvents {
   /** `⌥`+grid key: commit the node in that slot, if a node is bound there. */
   onCommit: (code: string) => void;
+  /**
+   * `⌥⌫`: remove the last commit whole, however many phrases it inserted.
+   *
+   * A hop is one decision that inserted many characters — at depth 3, three phrases of
+   * them — so character-level undo is the wrong granularity for reversing it
+   * (DESIGN.md §11). Plain `⌫` is deliberately left alone and still deletes one
+   * character; a backspace that sometimes removes six words is a backspace you cannot
+   * trust. macOS would delete the previous word here, so this chord must be prevented
+   * whether or not there is a hop to pop.
+   */
+  onUndoHop: () => void;
 }
 
 export class InputRouter {
@@ -26,6 +37,13 @@ export class InputRouter {
       if (!(event instanceof KeyboardEvent)) return;
       // `⌥` alone. `⌘⌥` and `⌃⌥` are other people's chords, so they pass through.
       if (!event.altKey || event.metaKey || event.ctrlKey) return;
+
+      if (event.code === 'Backspace') {
+        event.preventDefault();
+        events.onUndoHop();
+        return;
+      }
+
       if (!slotForCode(event.code)) return;
 
       event.preventDefault();

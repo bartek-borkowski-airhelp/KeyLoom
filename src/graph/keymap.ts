@@ -8,6 +8,10 @@
  *   spine    H     J     K     L      ← the greedy path, under resting fingers
  *   lower    N     M     ,     .
  *
+ * Depth is *sequence*: a column is one hop, and a key commits every home-row node to its
+ * left and then its own. So rolling `h→j→k→l` walks the default continuation outward,
+ * which is the isomorphism the project is named for.
+ *
  * Two rules this module exists to enforce:
  *
  * **A key's meaning is its slot, never its content.** Bindings are derived from
@@ -31,6 +35,18 @@ export const GRID_ROWS: readonly SlotRow[] = ['upper', 'spine', 'lower'];
 
 /** Columns available. Depth beyond this has no key, so it cannot be committed. */
 export const MAX_GRID_DEPTH = 4;
+
+/**
+ * Columns the grid can actually address, given a configured depth.
+ *
+ * The keyboard is the hard limit: a node in a fifth column would be readable and
+ * unpressable, which is worse than absent. So `config.maxDepth` is a request and this is
+ * the answer — every module that walks columns asks here rather than reading the config
+ * directly, and depth pruning stays one rule in one place (DESIGN.md §10).
+ */
+export function clampDepth(depth: number): number {
+  return Math.min(Math.max(Math.floor(depth), 1), MAX_GRID_DEPTH);
+}
 
 const CODES: Record<SlotRow, readonly string[]> = {
   upper: ['KeyY', 'KeyU', 'KeyI', 'KeyO'],

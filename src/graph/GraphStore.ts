@@ -7,12 +7,27 @@
  * mutates it, generation results mutate it, and it renders; nothing reads the model
  * directly.
  *
- * Two things here carry the instrument:
+ * Four things here carry the instrument:
  *
  * **A tree belongs to a prefix.** Every node describes a continuation of one exact
  * buffer prefix, so `prefix` is stored alongside them and every lookup is checked
  * against the buffer's current prefix. That is what makes "a hotkey never binds to a
  * stale node" a single comparison rather than a discipline.
+ *
+ * **A column is a hop; a row is a phrasing of it.** The grid has three rows, so a column
+ * holds one greedy node and at most two alternatives *to that same node* — which is what
+ * a column is: the three ways this one hop could go. Depth is therefore sequence rather
+ * than fan-out. Column 2 holds the continuations of column 1's home-row node, column 3
+ * the continuations of column 2's, and a node's text is the whole path to it: every
+ * home-row node to its left, then its own phrase. One keypress commits all of it
+ * (DESIGN.md §8, and the timeline in §9 — "children of fork 1 → ⌥j, ⌥u, ⌥m").
+ *
+ * That is also the whole of the pruning rule, and it is positional rather than
+ * arbitrary: the grid can address 3×`maxDepth` nodes, so the tree generated is exactly
+ * the one the grid can address. Width is pruned to the two most probable alternatives at
+ * each hop (`maxSiblings`), depth to the columns that have keys (`clampDepth`), and the
+ * sub-branches of an off-row node are never generated at all, because no key could reach
+ * one.
  *
  * **Typing steers a tree rather than killing it.** The characters typed past a tree's
  * own prefix are kept as `typed`, and every branch is matched against them: a branch
@@ -22,15 +37,14 @@
  * currently valid for, and that — not the prefix it was generated for — is what the
  * single comparison above is against.
  *
- * **Slots are positional.** Rank 0 of the runners-up always takes the upper row and
- * rank 1 always the lower one, so a key means a place and not a phrase. An
- * unexpandable branch leaves its slot empty rather than letting the next one slide up
- * (DESIGN.md §10).
+ * **Slots are positional.** Rank 0 of the alternatives always takes the upper row and
+ * rank 1 always the lower one, so a key means a place and not a phrase. An unexpandable
+ * branch leaves its slot empty rather than letting the next one slide up (DESIGN.md §10).
  */
 import { config } from '../config.ts';
 import type { PredictedToken } from '../prediction/types.ts';
-import { cutPhrase, textOf } from './forks.ts';
-import { codeForSlot, glyphForCode, slotForCode, slotKey } from './keymap.ts';
+import { cutPhrase, textOf, type Phrase } from './forks.ts';
+import { clampDepth, codeForSlot, glyphForCode, slotForCode, slotKey } from './keymap.ts';
 import type {
   Continuation,
   GraphNode,
@@ -41,21 +55,40 @@ import type {
   SlotRow,
 } from './types.ts';
 
-const SPINE: Slot = { depth: 1, row: 'spine' };
-
-/** Runner-up rank → row. Fixed, because a key's meaning is its slot (DESIGN.md §10). */
+/** Alternative rank → row. Fixed, because a key's meaning is its slot (DESIGN.md §10). */
 const SIBLING_ROWS: readonly SlotRow[] = ['upper', 'lower'];
+
+const HOME_ROW: SlotRow = 'spine';
 
 interface Branch {
   slot: Slot;
   status: NodeStatus;
   /**
-   * The raw token that opens this branch — a subword fragment as often as not, and
-   * never displayed. It is the branch's identity while unexpanded, and the tail of
-   * the prompt that turns it into a phrase.
+   * Verbatim path text of every column before this one — the home-row phrases a press of
+   * this key commits on the way to this node. Empty at depth 1.
    */
-  seed: string;
-  text: string;
+  base: string;
+  /**
+   * This column's own text: the readable phrase once it has one, and before that the raw
+   * opening token the model branched on.
+   */
+  own: string;
+  /**
+   * True while `own` is still only that opening token — a subword fragment as often as
+   * not, so it can be neither displayed nor committed, and it matches typed text only
+   * loosely.
+   */
+  fragment: boolean;
+  /**
+   * The absolute prompt whose continuation this branch's phrase is: the buffer prefix,
+   * the path before this column, and this column's opening token. Null on a home-row
+   * node, which has no opening token and costs no request of its own.
+   *
+   * It is also an identity. Two branches with the same stem are continuations of the
+   * same prompt, whatever tree they belong to, so an expansion that has already been
+   * paid for can be carried into the tree that replaces it — see `Tree.inherited`.
+   */
+  stem: string | null;
   promoted: Continuation | null;
 }
 
@@ -79,15 +112,63 @@ interface Tree {
    * or caret move disturbs it.
    */
   tail: string;
-  /** The greedy path continuing `prefix`. Grows as the stream arrives. */
+  /**
+   * The greedy path continuing `prefix`, as one run of tokens. Grows as the stream
+   * arrives, and the home row is *sliced* out of it: column 1 is the first phrase cut
+   * from it, column 2 the phrase cut from what is left, and so on. So every home-row
+   * node past the first costs no request of its own — which is the same observation
+   * re-rooting rests on (DESIGN.md §12), spent ahead of the commit rather than after it.
+   */
   source: PredictedToken[];
   /** True once the scheduler has stopped extending the window. */
   spineSealed: boolean;
-  /** Text before the branch point — confident, and shared by every branch. */
-  lead: string;
+  /**
+   * True when the last column the chain reached ran out of window rather than ending at
+   * a real stop — i.e. more tokens would buy more columns. What `needsMoreSpine` reads.
+   */
+  windowShort: boolean;
   /** Whether the spine came from a promoted tail rather than a fresh request. */
   reRooted: boolean;
   branches: Map<string, Branch>;
+  /**
+   * Expansions the tree this one replaced had already paid for, keyed by stem.
+   *
+   * A commit re-roots: the columns past the committed one were generated from prompts
+   * that are still exactly valid, they have merely shifted one place left (DESIGN.md
+   * §12). Their home-row phrases come back for free, because the promoted tokens re-cut
+   * to the same columns — but their alternatives cost a request each, and at
+   * `maxDepth: 4` throwing those away discards most of the request budget for a commit
+   * that changed nothing about them.
+   *
+   * Stem equality is the whole test, and it is exact rather than heuristic: same
+   * absolute prompt means same continuation, so the phrase is as valid in this tree as
+   * it was in the last one and still lands bit-identically in the buffer. Which also
+   * means this needs no notion of *why* the tree changed — a regeneration that happens
+   * to reproduce a prompt keeps its expansion too. What the two trees need not agree on
+   * is where they split that prompt, which is why this holds absolute text rather than
+   * branches; see `Expansion` and `adopt`.
+   */
+  inherited: Map<string, Expansion>;
+}
+
+/**
+ * An expansion some tree has already paid for, in the only terms that outlive the tree:
+ * the absolute prompt it continues — the stem it is keyed by — and the absolute text it
+ * puts in the buffer.
+ *
+ * Deliberately not a `Branch`. A branch splits that text into the path before its column
+ * and the column's own phrase, and *where* it splits is a fact about the tree holding it,
+ * not about the expansion: a keystroke moves the split one character right, and a commit
+ * moves it a whole phrase left, while the stem stays the same string either way. Carrying
+ * the old split into the new tree would leave `base + own` no longer reconstructing the
+ * prompt, and the difference is text already at the caret — committed a second time, and
+ * printed in the cell that promised it. So only the absolute text is kept, and the
+ * adopting tree re-splits it at its own base.
+ */
+interface Expansion {
+  /** `prefix + base + own` of the branch this came from: what a press would insert. */
+  text: string;
+  promoted: Continuation | null;
 }
 
 export class GraphStore {
@@ -116,17 +197,19 @@ export class GraphStore {
    *
    * `seed` is a promoted tail from a commit: tokens the model already produced past
    * the committed phrase, which continue `prefix` bit-identically and so are still
-   * exactly valid (DESIGN.md §12). Passing them means the spine paints with no
-   * request at all.
+   * exactly valid (DESIGN.md §12). Passing them means the home row paints with no
+   * request at all — as many columns of it as they reach.
    *
    * The tree being replaced stays on screen until this one has a phrase — the graph
-   * does not blink empty for the duration of a request.
+   * does not blink empty for the duration of a request — and hands over its expansions,
+   * which any column of the new tree that continues the same prompt adopts.
    *
    * `tail` is the buffer's text after the caret, the baseline every later filter is
    * measured against.
    */
   open(prefix: string, tail: string, seed?: Continuation | null): void {
-    if (this.tree && hasVisibleNode(this.tree)) this.shown = this.tree;
+    const outgoing = this.tree;
+    if (outgoing && hasVisibleNode(outgoing)) this.shown = outgoing;
     const usable = seed && seed.prompt === prefix ? seed.tokens : [];
     this.tree = {
       prefix,
@@ -134,9 +217,13 @@ export class GraphStore {
       tail,
       source: [...usable],
       spineSealed: false,
-      lead: '',
+      windowShort: false,
       reRooted: usable.length > 0,
       branches: new Map(),
+      // Both the tree being replaced and the one still holding the screen, since those
+      // differ whenever a regeneration is superseded before it had anything of its own.
+      // Backspacing a keystroke lands back on prompts the held tree already paid for.
+      inherited: expansionsOf(this.shown, outgoing),
     };
     this.recut();
   }
@@ -182,7 +269,9 @@ export class GraphStore {
   /**
    * The prompt that would extend the spine window: the tree's prefix plus everything
    * generated so far. Extending rather than re-requesting keeps the prompt prefix
-   * append-only, so the KV cache survives and the hop stays in the warm band.
+   * append-only, so the KV cache survives and the hop stays in the warm band — and it is
+   * one window for the whole home row, not one per column, so the columns past the first
+   * are cut out of tokens that were going to be fetched anyway.
    */
   extensionPrompt(): string | null {
     if (!this.tree) return null;
@@ -190,13 +279,14 @@ export class GraphStore {
   }
 
   /**
-   * Whether the spine phrase still depends on tokens that haven't arrived. False
-   * means the phrase is cut at a real stop and more tokens would only extend the
-   * material past it.
+   * Whether more tokens would buy more home row: either the column being cut is still
+   * growing, or there are columns left in the grid and the window ran out before them.
+   * False means the chain ended at a real stop, and further tokens would only extend
+   * material past the last column the grid can address.
    */
   needsMoreSpine(): boolean {
     if (!this.tree || this.tree.spineSealed) return false;
-    return !cutPhrase(this.tree.source, { precedingText: this.tree.prefix }).settled;
+    return this.tree.windowShort;
   }
 
   appendSpineToken(token: PredictedToken): void {
@@ -214,9 +304,15 @@ export class GraphStore {
 
   /**
    * Branches still waiting to be turned into readable phrases, in the order they
-   * should be spent requests on: most probable runner-up first, shallowest first.
+   * should be spent requests on: shallowest column first, and within a column the more
+   * probable alternative first.
+   *
+   * Shallowest first because a shallow slot is the likelier press — it is the smaller
+   * commitment and the one the eye reaches first — and because it is the one a `⌥h` would
+   * re-root onto, where an already-expanded alternative survives the commit. Interleaving
+   * this with the window growing, instead of running strictly after it, is issue #6.
    */
-  pendingExpansions(maxDepth = config.maxDepth): Slot[] {
+  pendingExpansions(maxDepth = clampDepth(config.maxDepth)): Slot[] {
     if (!this.tree) return [];
     const pending: Slot[] = [];
     for (let depth = 1; depth <= maxDepth; depth++) {
@@ -229,16 +325,13 @@ export class GraphStore {
   }
 
   /**
-   * The prompt that turns a candidate token into a readable phrase: the buffer, the
-   * text every branch shares, then the branch's own opening token. This is also
-   * exactly the text the node will commit up to that point, which is what lets the
-   * expansion's leftover tokens be promoted on commit.
+   * The prompt that turns a candidate token into a readable phrase: the buffer, the path
+   * to this column, the text this column's branches share, then the branch's own opening
+   * token. This is also exactly the text the node will commit up to that point, which is
+   * what lets the expansion's leftover tokens be promoted on commit.
    */
   expansionPrompt(slot: Slot): string | null {
-    const tree = this.tree;
-    const branch = tree?.branches.get(slotKey(slot));
-    if (!tree || !branch) return null;
-    return tree.prefix + tree.lead + branch.seed;
+    return this.tree?.branches.get(slotKey(slot))?.stem ?? null;
   }
 
   markExpanding(slot: Slot): void {
@@ -260,13 +353,19 @@ export class GraphStore {
     const tree = this.tree;
     const branch = tree?.branches.get(slotKey(slot));
     if (!tree || !branch) return;
+    // A phrase belongs to the prompt it was generated from, and a slot is not that
+    // prompt: a re-cut can retire a branch and put a different one in the same slot
+    // while its request is in flight. The stem is the identity, so compare it rather
+    // than trusting the slot to have stayed still.
+    if (branch.stem !== continuation.prompt) return;
 
-    const opening = tree.lead + branch.seed;
-    // The node is one phrase, and the shared lead plus the opening token are already
-    // part of it, so what they spend comes off both ends of the word budget.
-    const spent = countWords(opening);
+    // The node's own phrase is only this column's text — the path before it belongs to
+    // the home-row nodes a press would commit on the way here, and spends none of this
+    // node's word budget. What the shared lead and the opening token spend does come off
+    // both ends of it.
+    const spent = countWords(branch.own);
     const phrase = cutPhrase(continuation.tokens, {
-      precedingText: tree.prefix + opening,
+      precedingText: branch.stem,
       minWords: Math.max(1, config.minPhraseWords - spent),
       maxWords: Math.max(1, config.maxPhraseWords - spent),
     });
@@ -283,10 +382,11 @@ export class GraphStore {
       return;
     }
 
-    branch.text = opening + phrase.text;
+    branch.own += phrase.text;
+    branch.fragment = false;
     branch.status = 'ready';
     branch.promoted = promote(
-      tree.prefix + branch.text,
+      tree.prefix + branch.base + branch.own,
       continuation.tokens.slice(phrase.end),
     );
     this.notify();
@@ -301,10 +401,11 @@ export class GraphStore {
   }
 
   /**
-   * What pressing `code` commits, or null if it commits nothing — which is the case
-   * for an empty slot, a branch that is not a readable phrase yet, a branch the typed
-   * text has filtered away, and any node belonging to a superseded tree. A keypress
-   * must only ever insert text the user could read in that slot.
+   * What pressing `code` commits — the whole path from the root to that node, in one
+   * action — or null if it commits nothing. Nothing is the case for an empty slot, a
+   * branch that is not a readable phrase yet, a branch the typed text has filtered away,
+   * a column the grid cannot address, and any node belonging to a superseded tree. A
+   * keypress must only ever insert text the user could read in that slot.
    *
    * Resolved against the tree that is *on screen* rather than the one being generated,
    * which is what lets a filtered branch stay pressable with no round trip. That is
@@ -318,7 +419,7 @@ export class GraphStore {
     if (!tree || livePrefix(tree) !== prefix) return null;
 
     const slot = slotForCode(code);
-    if (!slot || slot.depth > config.maxDepth) return null;
+    if (!slot || slot.depth > clampDepth(config.maxDepth)) return null;
 
     const branch = tree.branches.get(slotKey(slot));
     if (!branch || branch.status !== 'ready') return null;
@@ -330,26 +431,29 @@ export class GraphStore {
   }
 
   snapshot(): GraphSnapshot {
+    const depth = clampDepth(config.maxDepth);
     const tree = this.visible();
     if (!tree) {
-      return { prefix: '', depth: config.maxDepth, nodes: [], ghost: '', empty: true };
+      return { prefix: '', depth, nodes: [], ghost: '', empty: true };
     }
 
     const prefix = livePrefix(tree);
     const nodes: GraphNode[] = [];
     for (const branch of tree.branches.values()) {
-      if (branch.slot.depth > config.maxDepth) continue;
+      if (branch.slot.depth > depth) continue;
       const node = toNode(tree, branch, prefix);
       if (node) nodes.push(node);
     }
 
-    const spine = tree.branches.get(slotKey(SPINE));
+    const spine = tree.branches.get(slotKey({ depth: 1, row: HOME_ROW }));
     return {
       prefix,
-      depth: config.maxDepth,
+      depth,
       nodes,
-      // The ghost is the home-row phrase, so what `⌥h` commits is legible inline
-      // before the graph has even been read. Filtered down to the remainder like any
+      // The ghost is the *first* home-row phrase, so what `⌥h` commits is legible inline
+      // before the graph has even been read. Not the whole home row: the ghost sits in
+      // the buffer's own text, and four columns of it spliced at the caret would read as
+      // a paragraph the user had already written. Filtered down to the remainder like any
       // other node — the typed characters are already at the caret, in real text.
       ghost: spine ? (matchBranch(tree, spine)?.remainder ?? '') : '',
       empty: !nodes.some((node) => node.text !== ''),
@@ -389,51 +493,71 @@ export class GraphStore {
   }
 
   /**
-   * Re-derive every branch from the tokens held so far. Cheap enough to run per
-   * streamed token, which is what lets the spine paint as it arrives.
+   * Re-derive every column from the tokens held so far. Cheap enough to run per streamed
+   * token, which is what lets the home row paint as it arrives.
+   *
+   * One pass, left to right: cut a phrase, plant the column, then cut the next phrase out
+   * of what is left. A settled cut cannot move when more tokens arrive — the scan stops
+   * at the first stop it finds, and appending never changes an earlier position — so a
+   * column that exists is immutable, and the chain can only ever grow rightward.
    */
   private recut(): void {
     const tree = this.tree;
     if (!tree) return;
 
-    const phrase = cutPhrase(tree.source, { precedingText: tree.prefix });
-    const readable = tree.spineSealed || phrase.settled;
+    const depth = clampDepth(config.maxDepth);
+    /** Token index this column's phrase starts at. */
+    let start = 0;
+    /** Path text of the columns before this one. */
+    let base = '';
+    let planted = 0;
+    tree.windowShort = false;
 
-    setBranch(tree, {
-      slot: SPINE,
-      // The spine is the greedy path, so it has no opening token to expand — it is
-      // readable the moment its phrase stops growing.
-      status: readable && phrase.text !== '' ? 'ready' : 'candidate',
-      seed: '',
-      text: phrase.text,
-      promoted: promote(tree.prefix + phrase.text, tree.source.slice(phrase.end)),
-    });
+    while (planted < depth) {
+      const tokens = tree.source.slice(start);
+      const phrase = cutPhrase(tokens, { precedingText: tree.prefix + base });
+      const settled = phrase.settled || tree.spineSealed;
 
-    tree.lead = phrase.fork ? textOf(tree.source, 0, phrase.fork.index) : '';
-
-    const alternatives = phrase.fork?.alternatives ?? [];
-    SIBLING_ROWS.forEach((row, rank) => {
-      const slot: Slot = { depth: 1, row };
-      const key = slotKey(slot);
-      const alternative = alternatives[rank];
-
-      if (!alternative) {
-        tree.branches.delete(key);
-        return;
+      // Nothing readable in the window yet — not even one whole word. The column stays
+      // absent rather than showing a fragment, which at depth 1 is the graph holding the
+      // previous tree on screen and deeper is a slot waiting to fill.
+      if (phrase.text === '') {
+        tree.windowShort = !phrase.settled;
+        break;
       }
-      // Rebuilding a branch that is already expanding or ready would throw away the
-      // request that got it there. The branch point cannot move once found — forks
-      // are discovered in stream order — so an unchanged seed means unchanged branch.
-      if (tree.branches.get(key)?.seed === alternative.token) return;
 
+      planted++;
+      const slot: Slot = { depth: planted, row: HOME_ROW };
       setBranch(tree, {
         slot,
-        status: 'candidate',
-        seed: alternative.token,
-        text: '',
-        promoted: null,
+        // The home row is the greedy path, so it has no opening token to expand — a
+        // column of it is readable the moment its phrase stops growing.
+        status: settled ? 'ready' : 'candidate',
+        base,
+        own: phrase.text,
+        fragment: false,
+        stem: null,
+        promoted: promote(tree.prefix + base + phrase.text, tokens.slice(phrase.end)),
       });
-    });
+      setAlternatives(tree, planted, base, tokens, phrase);
+
+      // This column is still growing, so where the next one starts isn't known yet.
+      if (!settled) {
+        tree.windowShort = true;
+        break;
+      }
+      // The model started a new paragraph. A phrase never crosses a line break, and
+      // neither does a path: one keypress that jumps into the next paragraph is not one
+      // continuation of this one.
+      if (phrase.reason === 'break') break;
+
+      base += phrase.text;
+      start += phrase.end;
+    }
+
+    for (const [key, branch] of tree.branches) {
+      if (branch.slot.depth > planted) tree.branches.delete(key);
+    }
 
     this.notify();
   }
@@ -442,6 +566,106 @@ export class GraphStore {
     const snapshot = this.snapshot();
     for (const listener of this.listeners) listener(snapshot);
   }
+}
+
+/**
+ * Plant this column's off-row nodes: the runners-up at the point inside its phrase where
+ * the model was first undecided, which are alternative phrasings of *this* hop and share
+ * everything before that point with the home-row node above or below them.
+ */
+function setAlternatives(
+  tree: Tree,
+  depth: number,
+  base: string,
+  tokens: PredictedToken[],
+  phrase: Phrase,
+): void {
+  const alternatives = phrase.fork?.alternatives ?? [];
+  const lead = phrase.fork ? textOf(tokens, 0, phrase.fork.index) : '';
+
+  SIBLING_ROWS.forEach((row, rank) => {
+    const slot: Slot = { depth, row };
+    const key = slotKey(slot);
+    const alternative = alternatives[rank];
+
+    if (!alternative) {
+      tree.branches.delete(key);
+      return;
+    }
+
+    const stem = tree.prefix + base + lead + alternative.token;
+    // Rebuilding a branch that is already expanding or ready would throw away the
+    // request that got it there. The stem is the branch's identity, and a branch point
+    // cannot move once found — forks are discovered in stream order — so an unchanged
+    // stem means an unchanged branch.
+    if (tree.branches.get(key)?.stem === stem) return;
+
+    // Whatever tree paid for this prompt, the phrase it bought is a continuation of it,
+    // so it is as valid here as it was there. Re-rooting is where this pays: the columns
+    // past a commit shift left with their expansions intact.
+    tree.branches.set(
+      key,
+      adopt(tree, slot, base, stem) ?? {
+        slot,
+        status: 'candidate',
+        base,
+        own: lead + alternative.token,
+        fragment: true,
+        stem,
+        promoted: null,
+      },
+    );
+  });
+}
+
+/**
+ * Take over an expansion already paid for at this stem, re-split at this tree's own base,
+ * or null if nothing has continued this prompt.
+ *
+ * The re-split is the whole of it, and it is exact rather than a best effort. Both trees
+ * built the same stem as *their* absolute base followed by the branch's opening token, so
+ * this tree's base is a prefix of the stem, which is a prefix of the text the expansion
+ * puts in the buffer. Cutting that text at this base therefore yields precisely the part
+ * this column still owes — whether the base grew because the user typed into the phrase,
+ * or shrank because a commit moved the tree's prefix past it.
+ */
+function adopt(tree: Tree, slot: Slot, base: string, stem: string): Branch | null {
+  const inherited = tree.inherited.get(stem);
+  const absoluteBase = tree.prefix + base;
+  // Belt and braces: the invariant above makes this hold by construction, and if it ever
+  // stops holding the slot is worth a fresh request rather than a mis-split commit.
+  if (!inherited?.text.startsWith(absoluteBase)) return null;
+
+  return {
+    slot,
+    status: 'ready',
+    base,
+    own: inherited.text.slice(absoluteBase.length),
+    fragment: false,
+    stem,
+    // Absolute already — a promoted tail names the prompt it continues, and that prompt
+    // is a fact about the model's output rather than about either tree.
+    promoted: inherited.promoted,
+  };
+}
+
+/**
+ * Every expansion these trees have paid for, keyed by the prompt that bought it. Later
+ * trees win, though a collision means two identical prompts and so identical phrases.
+ */
+function expansionsOf(...trees: Array<Tree | null>): Map<string, Expansion> {
+  const expansions = new Map<string, Expansion>();
+  for (const tree of trees) {
+    if (!tree) continue;
+    for (const branch of tree.branches.values()) {
+      if (branch.stem === null || branch.status !== 'ready') continue;
+      expansions.set(branch.stem, {
+        text: tree.prefix + branch.base + branch.own,
+        promoted: branch.promoted,
+      });
+    }
+  }
+  return expansions;
 }
 
 /** The buffer prefix a tree currently continues: what it was grown for, plus typing. */
@@ -482,24 +706,27 @@ interface Match {
 /**
  * Match a branch against what the user has typed, or null if it no longer matches.
  *
- * Two cases, because a branch is not always fully known. A `ready` branch has its whole
- * phrase, so the test is one-sided — the phrase must start with what has been typed —
- * and what is left over is what it commits. An unexpanded branch has only its opening
- * token, so the test is two-sided: it survives while the typed text and the opening are
- * still consistent with each other, in either direction, since typing past the opening
- * says nothing about the phrase that has not been generated yet. It cannot be pressed
- * either way, so a wrong guess there costs a `…` on screen and never a wrong commit.
+ * The text being matched is the whole path — a press commits every column to the left of
+ * this node as well, so those are the characters the typing has to agree with, and the
+ * remainder is what is left of the path rather than of the node.
+ *
+ * Two cases, because a branch is not always fully known. A branch with its phrase is
+ * matched one-sidedly — the path must start with what has been typed — and what is left
+ * over is what it commits. One that is still only an opening token is matched two-sidedly:
+ * it survives while the typed text and what is known of it are consistent with each other,
+ * in either direction, since typing past the opening says nothing about the phrase that
+ * has not been generated yet. It cannot be pressed either way, so a wrong guess there
+ * costs a `…` on screen and never a wrong commit.
  *
  * The comparison is against the text the branch would actually *insert* — `joinSeam`
  * applied — not its raw tokens, so a branch whose leading space was dropped against a
  * buffer that already ended in one still matches the letter the user typed next.
  */
 function matchBranch(tree: Tree, branch: Branch): Match | null {
-  const known = branch.text !== '' ? branch.text : tree.lead + branch.seed;
-  const seam = joinSeam(tree.prefix, known);
+  const seam = joinSeam(tree.prefix, branch.base + branch.own);
   const typed = tree.typed;
 
-  if (branch.text === '') {
+  if (branch.fragment) {
     const consistent = seam.text.startsWith(typed) || typed.startsWith(seam.text);
     return consistent ? { consumed: typed, remainder: '', verbatim: true } : null;
   }
@@ -532,19 +759,31 @@ function toNode(tree: Tree, branch: Branch, prefix: string): GraphNode | null {
   const match = matchBranch(tree, branch);
   if (!match) return null;
 
+  // A node shows its own phrase, not the path it commits. The path is on screen already —
+  // it is the home-row cells to the left of this one, which is what the grid geometry is
+  // for and what reading before pressing means (DESIGN.md §8, §10). Repeating it in every
+  // cell would print the first column's words four times over.
+  //
+  // Unless the typing has eaten all the way into this column, in which case this node's
+  // own phrase *is* the whole of what it still inserts, and the part of it already at the
+  // caret comes off the front like anywhere else.
+  const atCaret = match.remainder.length <= branch.own.length;
+  const shown = atCaret ? match.remainder : branch.own;
+
   // A branch that finishes a word the user was part-way through typing reads as a
   // fragment on its own, so the typed part is carried into the label. Display only —
   // `text` stays verbatim. `prefix` here already includes the typed characters, so
-  // this is also what shows the consumed prefix of a filtered branch.
-  const continuesWord =
-    match.remainder !== '' && !/^\s/.test(match.remainder) && /\S$/.test(prefix);
+  // this is also what shows the consumed prefix of a filtered branch. Only a label that
+  // lands at the caret can be continuing a word there; a deeper one continues the column
+  // to its left instead, and that column's cell is the one showing the word.
+  const continuesWord = atCaret && shown !== '' && !/^\s/.test(shown) && /\S$/.test(prefix);
   const carried = continuesWord ? (/(\S+)$/.exec(prefix)?.[1] ?? '') : '';
 
   return {
     slot: branch.slot,
     status: branch.status,
     text: match.remainder,
-    label: match.remainder.replace(/^\s+/, ''),
+    label: shown.replace(/^\s+/, ''),
     carried,
     consumed: match.consumed,
     code,
@@ -552,8 +791,24 @@ function toNode(tree: Tree, branch: Branch, prefix: string): GraphNode | null {
   };
 }
 
+/**
+ * A tail worth re-rooting onto, or null.
+ *
+ * A tail that *opens* on a line break is worth nothing, and worse than nothing: a phrase
+ * never crosses a break, so the tree it seeds cuts an empty phrase at token 0 and settles
+ * there — no column, and `windowShort` false, so nothing ever asks for more. The graph
+ * would go blank and stay blank while the status line reported a free re-root. It cannot
+ * be salvaged by dropping the break either, since the tokens past it continue a prompt
+ * with the break in it, not the buffer. So it is refused, and the commit pays for a
+ * window from the new prefix like any other.
+ *
+ * Not an edge case: a column cut at a break ends *at* the break token, so the tail past
+ * it begins there by construction (DESIGN.md §12).
+ */
 function promote(prompt: string, tokens: PredictedToken[]): Continuation | null {
-  return tokens.length >= config.minPromotedTokens ? { prompt, tokens } : null;
+  if (tokens.length < config.minPromotedTokens) return null;
+  if (tokens[0]?.token.includes('\n')) return null;
+  return { prompt, tokens };
 }
 
 /**

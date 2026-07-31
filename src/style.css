@@ -9,6 +9,10 @@
   --ok: #9ece6a;
 
   --buffer-font: 17px/1.7 ui-monospace, "SF Mono", Menlo, monospace;
+  /* One hop's phrase is at most `maxPhraseWords` words, which wraps to two or three
+     lines here. Every column is this wide, whatever the depth — or, on a window too
+     narrow for that, equally narrower. See `.graph`. */
+  --slot-width: 11.5rem;
 }
 
 * {
@@ -24,7 +28,8 @@ body {
 }
 
 #app {
-  max-width: 60rem;
+  /* Wide enough for the buffer plus four columns of graph at --slot-width. */
+  max-width: 74rem;
   margin: 0 auto;
   padding: 3rem 2rem;
 }
@@ -63,7 +68,10 @@ kbd {
 
 .workbench {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(15rem, 20rem);
+  /* The graph takes the width its columns need — one slot per depth — and the buffer
+     takes the rest. `auto` rather than a fixed track so raising `maxDepth` widens the
+     graph instead of squeezing four columns into one column's worth of space. */
+  grid-template-columns: minmax(18rem, 1fr) auto;
   gap: 1.25rem;
   align-items: start;
 }
@@ -126,11 +134,22 @@ kbd {
    Column = graph depth, row = vertical position, and the middle row is the greedy
    spine. Cells are laid out by grid position only — there is no layout algorithm
    here and there shouldn't be one (DESIGN.md §10). Rows are appended in
-   upper/spine/lower order, so the column count sets the row split. */
+   upper/spine/lower order, so the column count sets the row split.
+
+   A column is one hop, and a cell shows one hop's phrase, so the columns are equal
+   width and stay that way as depth changes: a slot is a place, and places don't
+   resize under your fingers.
+
+   `--slot-width` is therefore a cap rather than a fixed size. Four fixed columns give
+   the grid a min-content width the workbench cannot shrink below — around 1135px once
+   the buffer's own minimum and the page padding are counted — and under that the graph
+   runs off the side of the page and scrolls the whole document. A slot narrower than it
+   would like is legible; a slot the user has to scroll sideways to reach is not a
+   position on the keyboard any more. All four shrink together, so they stay equal. */
 
 .graph {
   display: grid;
-  grid-template-columns: repeat(var(--graph-depth, 1), minmax(0, 1fr));
+  grid-template-columns: repeat(var(--graph-depth, 1), minmax(0, var(--slot-width)));
   gap: 0.55rem;
   transition: opacity 120ms ease-out;
 }

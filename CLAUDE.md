@@ -4,17 +4,20 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project status
 
-Milestones 1–3 are in (issues #1, #2, #3). The buffer streams a live continuation as inline
-ghost text; forks are cut out of the logprob stream into readable phrase nodes; three
-candidates render in the home-row column with live hotkeys; `⌥h`/`⌥y`/`⌥n` commit a whole
-phrase, and committing re-roots the tree rather than regenerating it. Typing steers the graph
-instead of destroying it: a typed character prefix-filters the live tree with no request, and
-the surviving branches stay pressable and commit only what has not been typed yet. Every
-module named under "Architecture" now exists.
+Milestones 1–3 and 5 are in (issues #1, #2, #3, #5). The buffer streams a live continuation as
+inline ghost text; forks are cut out of the logprob stream into readable phrase nodes; the grid
+runs to **`maxDepth: 4`**, so
+all twelve slots are addressable and one keypress commits the whole path to a node. Committing
+re-roots the tree rather than regenerating it, and the columns past the commit shift left with
+their expansions intact. Typing steers the graph instead of destroying it: a typed character
+prefix-filters the live tree with no request, and the surviving branches stay pressable and
+commit only what has not been typed yet. `⌥⌫` takes a whole commit back, however many phrases it
+inserted. Every module named under "Architecture" now exists.
 
-It runs at **`maxDepth: 1`** — the degrade-safe configuration (see "Known risks"). Still to
-build: hop-granular undo (#4), depth beyond the first column (#5), priority scheduling across
-depths (#6), SVG edges and modifier-hold disclosure (#7).
+Still to build: the rest of undo (#4 — one ordered stack shared with typed characters, and
+restoring a hop's graph from cache instead of regenerating), priority scheduling across depths
+(#6), SVG edges and modifier-hold disclosure (#7). `maxDepth: 1` remains the degrade-safe
+fallback and a one-line change (see "Known risks").
 
 ```bash
 npm run dev        # Vite on :5173
@@ -155,19 +158,24 @@ keydown ──▶ InputRouter ──▶ BufferStore ──┬──▶ GraphStor
 ```
 
 - **InputRouter** — classifies each keydown into: plain character, `⌥`+grid-key (commit),
-  `⌥⌫` (undo hop), or modifier-only (reveal labels). Dispatches; owns no state. Only the
-  commit chord is bound so far; undo is #4 and label disclosure is #7.
+  `⌥⌫` (undo hop), or modifier-only (reveal labels). Dispatches; owns no state. Label
+  disclosure is #7.
 - **BufferStore** — the text, plus the hop/edit undo stack. Single source of truth for what
-  the user has actually committed. Not split out yet: `BufferView` holds the text, and the undo
-  stack arrives with #4.
+  the user has actually committed. Not split out yet: `BufferView` holds the text and `main.ts`
+  holds the hop stack; one ordered stack shared with typed characters arrives with #4.
 - **GraphStore** — the current tree: nodes, their grid slots, their hotkeys, and per-node
   status (`candidate` → `expanding` → `ready`). A tree is stored against the exact buffer prefix
   it continues, plus the characters typed into it since — so a tree's prefix and its
   consumed-prefix offset together say which buffer it is valid for, and "never bind a hotkey to
-  a stale node" stays one comparison rather than a discipline.
+  a stale node" stays one comparison rather than a discipline. A column is one hop and a row is
+  a phrasing of it, so a node's text is the whole path to it (see "The hotkey grid"). Each
+  off-row branch also records the absolute prompt its phrase continues — its *stem* — which is
+  what lets an expansion outlive the tree that paid for it.
 - **ExpansionScheduler** — the hard part. Owns the serial request queue, priority ordering,
-  and cancellation. Currently the depth-1 shape: spine, then window extension, then runners-up
-  in rank order. Priority across depths is #6.
+  and cancellation. The order: the spine window (which is the whole home row, since the columns
+  are cut out of one token run), extending it while it is short of a phrase or a column, then
+  the off-row alternatives shallowest-first. Interleaving those two, and prioritising across
+  depths rather than walking them in order, is #6.
 - **PredictionSource** — the only module that knows HTTP or LM Studio exists. Keep this
   boundary narrow: LM Studio, Ollama, and `llama-server` all speak OpenAI-shaped APIs, so
   swapping backends should be a base-URL change, not a refactor.
@@ -216,17 +224,21 @@ Keyboard geometry mirrors graph geometry: keyboard column = graph depth, keyboar
 vertical position. The graph renders to the right of the buffer, so it's the right hand.
 
 ```
-GRAPH (right of buffer)          KEYBOARD (hold left ⌥)
-depth →  1     2     3     4     ┌───┬───┬───┬───┐
-                                 │ Y │ U │ I │ O │   ▲ upper siblings
-  ┌── because of ─┬─ a ─── tech  ├───┼───┼───┼───┤
-  │               └─ the ─ crew  │ H │ J │ K │ L │   ◀ SPINE (home row)
-──┼── due to ────── severe       ├───┼───┼───┼───┤
-  └── and the ───── crew         │ N │ M │ , │ . │   ▼ lower siblings
-                                 └───┴───┴───┴───┘
+GRAPH (right of buffer)                             KEYBOARD (hold left ⌥)
+depth →   1              2              3           ┌───┬───┬───┬───┐
+        by 30 minutes  . I had        staff delay   │ Y │ U │ I │ O │   ▲ another
+                                                    ├───┼───┼───┼───┤     phrasing
+─buffer─ for 2 hours ── due to a ────── crew issue ⋯│ H │ J │ K │ L │   ◀ SPINE
+                                                    ├───┼───┼───┼───┤     (home row)
+        due to a       and the crew   (empty)       │ N │ M │ , │ . │   ▼
+                                                    └───┴───┴───┴───┘
 ```
 
-Two rules that carry the whole interaction:
+Every cell in a column continues the *home-row* cell to its left, and a key commits that whole
+path: `⌥K` above inserts `for 2 hours due to a crew issue`, `⌥I` inserts
+`for 2 hours due to a staff delay`. The empty slot at `⌥,` stays empty.
+
+Three rules that carry the whole interaction:
 
 1. **A key's meaning is its slot, never its content.** Slots are assigned by position, so a
    key means the same spatial location no matter how the text churns. This is what makes
@@ -235,6 +247,12 @@ Two rules that carry the whole interaction:
 2. **The greedy spine occupies the home row.** The model's most likely continuation sits
    under resting fingers; diverging from it is a physical reach up or down. Rolling
    `h→j→k→l` accepts the default path progressively.
+3. **A column is a hop; a row is a phrasing of that hop.** Three rows means three nodes per
+   column, so a column holds the greedy node and at most two alternatives *to that same node*.
+   Depth is sequence, not fan-out: column 2 continues column 1's home-row node, and a key
+   commits every home-row node to its left and then its own. That is also the whole pruning
+   rule — the tree generated is exactly the tree the grid can address, so the sub-branches of an
+   off-row node are never generated, because no key could reach one (DESIGN.md §10).
 
 Bind on `event.code` (`KeyH`, `Comma`, `Period`, `Slash`) and always `preventDefault()`.
 Never bind `event.key`: on macOS `⌥`+letter emits dead keys and special characters (`⌥n` is a
@@ -261,14 +279,32 @@ they're worth stating.
   caret in real text, so a slot repeating it would read as a promise to type it twice. The one
   exception is display-only: a consumed prefix that lands mid-word is shown dimmed alongside
   the remainder, so the label stays a whole word rather than the fragment the model produced.
+- **A cell shows one hop, but its key commits the whole path.** The rest of the path is the
+  home-row cells to its left, on screen already — that adjacency is what the grid geometry is
+  *for*, and printing the path in every cell would repeat the first column's words in all four
+  of them. So `GraphNode.text` (what a press inserts) and `GraphNode.label` (what the cell
+  shows) are deliberately different lengths, and only a label that lands at the caret carries a
+  part-typed word.
 - **Committing a hop re-roots the tree; it does not regenerate it.** The subtree under node
   `X` was generated from the prompt `buffer + path(X)`, and after committing `X` the buffer
   *is* `buffer + path(X)` — bit-identical. So the subtree is still exactly valid: promote it
   and expand only the newly-exposed frontier. Discarding it wastes the majority of your
-  request budget.
-- **Undo is hop-granular.** One `⌥⌫` removes one whole commit and restores the graph that
-  accompanied it from cache. Plain `⌫` still deletes one character. Typed characters and hops
-  share one ordered undo stack.
+  request budget. Both halves of the subtree survive: the columns re-cut from the promoted
+  tokens for free, and their off-row expansions are adopted by stem — an expansion is a
+  continuation of an absolute prompt, so it belongs to whichever tree asks the same prompt.
+  What it does not carry over is where that prompt *splits* into path-so-far and own phrase:
+  that is a fact about the tree holding it, not about the expansion, so an adopted one is
+  re-split at its new base. Carrying the old split commits text already at the caret twice.
+- **Undo is hop-granular.** One `⌥⌫` removes one whole commit — at depth 3, three phrases of it
+  — because a hop is one decision however many characters it inserted. Plain `⌫` still deletes
+  one character. Typed characters and hops share one ordered undo stack, and restoring a hop's
+  graph from cache rather than regenerating is the part of this still owed (#4).
+- **A phrase never crosses a line break.** Not at a cut, not at token 0 of an expansion, and
+  not as a branch's opening token: a newline is the model proposing a new paragraph, so a node
+  that would offer one offers nothing instead. Easy hole to reopen — the checks live at three
+  places in `forks.ts` because a token run can *begin* at a break. A fourth is in `promote`:
+  a tail that begins at a break is refused rather than re-rooted onto, because the tree it
+  seeds cuts to nothing, settles there, and so never asks for the window it needs.
 - **The prompt prefix is append-only during a composition.** See the caching note above.
 - **In-flight requests are cancelled on buffer change.** Use `AbortController`. Because
   requests are serialized, an un-cancelled stale request delays every live one behind it.
@@ -277,10 +313,15 @@ they're worth stating.
 
 - **The expansion scheduler is the highest-risk component** and was deliberately scoped into
   the first milestone rather than deferred. The `maxDepth` knob is in `config.ts` and the app
-  currently ships at `maxDepth: 1` — the single-depth vertical slice, which exercises the whole
-  loop (fork detection, spatial layout, hotkey commit, re-rooting) without the scheduler's
-  concurrency logic. Build the deeper scheduler behind that knob so falling back stays a
-  one-line change rather than a teardown.
+  ships at `maxDepth: 4`; `maxDepth: 1` is the single-depth vertical slice, which exercises the
+  whole loop (fork detection, spatial layout, hotkey commit, re-rooting) with only the first
+  column. Keep the fallback a one-line change rather than a teardown: ask `clampDepth` for the
+  depth rather than reading the config, and don't let a column's existence be assumed anywhere.
+  Measured cost of the full grid, cold, against `llama-3.2-1b` on `"The flight was"`: **7
+  serialized requests — 1 for the window and 6 for the off-row expansions.** One 16-token window
+  covered all four home-row columns, which is the whole point of slicing them out of one run. A
+  commit at depth 3 then cost 2 requests to refill the window, with the shifted columns' own
+  expansions adopted rather than refetched. Budget by the off-row slots, not by the depth.
 - **Whole-tree addressing requires reading before pressing.** This is the accepted cost of
   committing multi-word paths in one keypress; progressive expansion is what makes it viable,
   by spending the user's ~300–500 ms of reading time on generation. If the tree ever finishes

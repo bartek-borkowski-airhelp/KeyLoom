@@ -271,9 +271,36 @@ sits permanently under resting fingers, and diverging from the default is a phys
 or down. `h→j→k→l` accepts the default path progressively. This is the detail that earns the
 "instrument" framing, and it's worth protecting in any future keymap change.
 
+**Consequence — a column is a hop, and a row is a phrasing of it.** *(Settled while building
+the multi-depth grid; the sketch above is looser than the grid can be.)* Three rows is three
+nodes per column, so a column holds one greedy node and at most two alternatives **to that
+same node** — the three ways this one hop could go. Depth is therefore *sequence*: column 2
+holds the continuations of column 1's home-row node, column 3 of column 2's, and pressing a
+key commits every home-row node to its left and then its own. This is what the §9 timeline
+already says — "children of fork 1 → `⌥j`, `⌥u`, `⌥m`", one node's children filling the whole
+next column — and it is the only projection that keeps the home row greedy all the way right,
+since a column fed by three different parents has no single greedy child to put under the
+resting finger.
+
+It also makes pruning positional rather than arbitrary: the tree generated is exactly the tree
+the grid can address. Width prunes to the two most probable alternatives at a hop, depth to the
+columns that have keys, and the sub-branches of an off-row node are never generated at all,
+because no key could ever reach one.
+
+The cost is that a row's cells can belong to different paths — `⌥n` and `⌥j` may read the same
+because one is an alternative *first* hop and the other the second hop of the default. Reading
+before pressing is already the accepted cost of §8; the SVG edges are what make it unambiguous,
+which is why they are not decoration.
+
 **Consequence — no layout algorithm is needed.** Because nodes are addressed by fixed grid
 slot, placement is a CSS Grid with an SVG edge overlay. No force-directed layout, no tree
 layout pass.
+
+**Consequence — the home row is nearly free.** The columns are cut out of one continuous token
+run: the first phrase is column 1, the next phrase out of what is left is column 2, and so on.
+So a four-column home row costs the tokens of one window rather than four requests, and only
+the off-row alternatives are paid for individually. This is the §12 observation spent ahead of
+the commit instead of after it.
 
 Empty slots stay empty; never renumber to fill gaps, or key meaning shifts and §8's mitigation
 is lost.

@@ -7,17 +7,21 @@
  * the only lever there is, so request slots are treated as a scarce serial resource
  * (DESIGN.md §9).
  *
- * The order, at `maxDepth: 1`:
+ * The order:
  *
- *   1. the spine — one request, or none at all when a commit promoted a tail into it
- *   2. extend the spine window if the phrase hadn't finished inside it
- *   3. the runners-up, most probable first, each lighting its hotkey as it lands
+ *   1. the spine window — one request, or none at all when a commit promoted a tail into
+ *      it. This is the *whole home row*: the columns are cut out of one continuous token
+ *      run, so column 2 onward costs no request of its own
+ *   2. extend that window while it is still short of a phrase, or short of a column
+ *   3. the off-row alternatives, shallowest column first and most probable first within
+ *      a column, each lighting its hotkey as it lands
  *
- * Nothing blocks: every stage publishes into the store as it completes, so the spine
- * is readable at ~13 ms warm and the branches fill in under the cover of the user
- * reading it. Depth beyond 1 and real priority ordering across depths are the
- * scheduler's remaining work (issue #6) — this is the shape they grow into, and
- * `maxDepth: 1` is the configuration to fall back to (DESIGN.md §13).
+ * Nothing blocks: every stage publishes into the store as it completes, so the first
+ * home-row phrase is readable at ~13 ms warm and the rest of the grid fills in under the
+ * cover of the user reading it. Sequential and naive is deliberate for this slice —
+ * interleaving the window with the expansions, and prioritising across depths rather than
+ * walking them in order, is issue #6. `maxDepth: 1` remains the configuration to fall back
+ * to (DESIGN.md §13), and it reduces to exactly the ordering above with one column.
  *
  * Cancellation is the other half of the job. Because requests are serialized, an
  * un-cancelled stale request delays every live one behind it, so a superseded run is
@@ -26,6 +30,7 @@
 import { config } from '../config.ts';
 import type { PredictionSource } from '../prediction/PredictionSource.ts';
 import type { GraphStore } from './GraphStore.ts';
+import { clampDepth } from './keymap.ts';
 import type { Continuation } from './types.ts';
 
 /** What the spine cost. `requests: 0` is a re-root: the tail was already valid. */
@@ -91,7 +96,7 @@ export class ExpansionScheduler {
       await this.growSpine(signal, live);
       if (!live()) return;
 
-      for (const slot of this.graph.pendingExpansions(config.maxDepth)) {
+      for (const slot of this.graph.pendingExpansions()) {
         if (!live()) return;
         const prompt = this.graph.expansionPrompt(slot);
         if (prompt === null) continue;
@@ -122,12 +127,14 @@ export class ExpansionScheduler {
   }
 
   /**
-   * Paint the spine, requesting only as much as it takes.
+   * Paint the home row, requesting only as much as it takes.
    *
-   * A promoted tail may already carry a whole phrase, in which case no request goes
-   * out. It may instead run out mid-phrase — as a fresh window can too — and then the
-   * window is *extended* rather than re-requested, because appending keeps the prompt
-   * prefix append-only and the KV cache intact.
+   * A promoted tail may already carry whole phrases, in which case no request goes out at
+   * all — as many columns as its tokens reach come for free. It may instead run out
+   * mid-phrase, or before the grid's last column — as a fresh window can too — and then
+   * the window is *extended* rather than re-requested, because appending keeps the prompt
+   * prefix append-only and the KV cache intact. One window feeds every column, so a
+   * deeper grid asks for more tokens, not for more requests.
    */
   private async growSpine(signal: AbortSignal, live: () => boolean): Promise<void> {
     const reRooted = this.graph.reRooted;
@@ -135,11 +142,15 @@ export class ExpansionScheduler {
     let totalMs = 0;
     let tokens = 0;
     let servedModel: string = config.model;
-    // One request to open the window, then `maxSpineExtensions` chances to finish the
-    // phrase inside it.
+    // One request to open the window, then `maxSpineExtensions` chances per column to
+    // finish the phrases inside it. Scaled by depth because the columns share the one
+    // window: a 16-token request usually covers two or three of them, so the ceiling only
+    // has to grow with depth for the case where it doesn't — and at `maxDepth: 1` it is
+    // exactly the ceiling a single phrase always had.
+    const extensions = config.maxSpineExtensions * clampDepth(config.maxDepth);
     let requests = 0;
 
-    while (this.graph.needsMoreSpine() && requests <= config.maxSpineExtensions) {
+    while (this.graph.needsMoreSpine() && requests <= extensions) {
       const prompt = this.graph.extensionPrompt();
       if (prompt === null) return;
 

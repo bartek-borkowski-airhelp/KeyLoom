@@ -104,6 +104,28 @@ export class BufferView {
     this.render();
   }
 
+  /**
+   * Take `count` characters back off the caret — the mirror image of `insert`, and used
+   * for exactly one thing: removing a whole hop in one action (DESIGN.md §11).
+   *
+   * Announces nothing, for the same reason `insert` doesn't: the caller decides what the
+   * graph does next, and it has a better answer than a regeneration.
+   */
+  remove(count: number): void {
+    const caret = this.caret;
+    const value = this.textarea.value;
+    const moved = Math.max(caret - count, 0);
+
+    this.textarea.value = value.slice(0, moved) + value.slice(caret);
+    this.textarea.setSelectionRange(moved, moved);
+
+    // The ghost continued the text that has just been removed, so it describes a caret
+    // that no longer exists.
+    this.ghost = '';
+    this.lastPrefix = this.prefix;
+    this.render();
+  }
+
   private get caret(): number {
     return this.textarea.selectionStart ?? this.textarea.value.length;
   }

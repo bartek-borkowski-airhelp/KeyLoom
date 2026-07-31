@@ -10,16 +10,17 @@
  * store, and the store renders. No component talks to the model directly and nothing
  * renders from anywhere but a store snapshot.
  *
- * This is issue #2: the whole instrument at one depth. `maxDepth: 1` is the
- * degrade-safe configuration and the current one (DESIGN.md §13) — the grid, fork
- * detection, hotkey commit and re-rooting are all real; depth beyond the first column
- * (#5) and priority scheduling across depths (#6) are not here yet.
+ * The grid runs to `config.maxDepth` columns, so a keypress commits a whole path — see
+ * `GraphStore` for what a column means. `maxDepth: 1` remains the degrade-safe
+ * configuration and a one-line change back (DESIGN.md §13). Still to come: priority
+ * scheduling across depths (#6), the rest of undo (#4 — the hop stack below is the part
+ * of it a path commit requires), and SVG edges (#7).
  */
 import './style.css';
 import { config } from './config.ts';
 import { ExpansionScheduler, type SpineReport } from './graph/ExpansionScheduler.ts';
 import { GraphStore } from './graph/GraphStore.ts';
-import { glyphForCode } from './graph/keymap.ts';
+import { clampDepth, glyphForCode } from './graph/keymap.ts';
 import type { GraphSnapshot } from './graph/types.ts';
 import { InputRouter } from './input/InputRouter.ts';
 import { PredictionSource } from './prediction/PredictionSource.ts';
@@ -36,8 +37,10 @@ root.innerHTML = `
     <h1>KeyLoom</h1>
     <p>
       Type. Candidate phrasings appear to the right — hold <kbd>⌥</kbd> and press the key
-      in a slot to commit that whole phrase. <kbd>⌥H</kbd> is the home row, and the home
-      row is the model's most likely continuation.
+      in a slot to commit everything on the path to it. The home row is the model's most
+      likely continuation, so <kbd>⌥H</kbd> takes the next phrase and <kbd>⌥J</kbd> takes
+      that one and the one after it; reach up or down for a different phrasing of the same
+      hop. <kbd>⌥⌫</kbd> takes a whole commit back.
     </p>
   </header>
   <div class="workbench"></div>
@@ -57,11 +60,21 @@ let debounceTimer: number | undefined;
  * written on success, never at dispatch.
  */
 let lastPrompt = '';
+/**
+ * Text each commit inserted, newest last — the hop stack `⌥⌫` pops.
+ *
+ * One entry per keypress, not per phrase: a depth-3 press inserted three phrases and is
+ * one decision, so it comes back off in one action (DESIGN.md §11). This is the slice of
+ * #4 that a path commit needs to be reversible at all; the rest of it — one ordered stack
+ * shared with typed characters, and restoring the graph that accompanied a hop from cache
+ * rather than regenerating it — belongs with the `BufferStore` that issue splits out.
+ */
+const hops: string[] = [];
 
 const view = new BufferView(workbench, {
   onPrefixChange: (prefix) => schedule(prefix),
 });
-const graphView = new GraphView(workbench, config.maxDepth);
+const graphView = new GraphView(workbench, clampDepth(config.maxDepth));
 
 const scheduler = new ExpansionScheduler(source, graph, {
   onSpine: (report) => reportSpine(report),
@@ -88,11 +101,14 @@ function paint(snapshot: GraphSnapshot = graph.snapshot()): void {
 
 graph.subscribe(paint);
 
-new InputRouter(document, { onCommit: (code) => commit(code) });
+new InputRouter(document, {
+  onCommit: (code) => commit(code),
+  onUndoHop: () => undoHop(),
+});
 view.focus();
 
 /**
- * Commit the node bound to `code`.
+ * Commit the node bound to `code` — the whole path to it, in one action.
  *
  * The store returns null for an empty slot, for a branch that is not yet a readable
  * phrase, and for any node belonging to a superseded tree — so this can only ever
@@ -115,6 +131,7 @@ function commit(code: string): void {
   }
 
   view.insert(hop.text);
+  hops.push(hop.text);
   window.clearTimeout(debounceTimer);
 
   // Re-root rather than regenerate. `hop.promoted` holds tokens the model produced past
@@ -122,6 +139,34 @@ function commit(code: string): void {
   // so they are still exactly valid and the new spine costs no request at all
   // (DESIGN.md §12).
   scheduler.run(view.prefix, view.tail, hop.promoted);
+}
+
+/**
+ * Take the last commit back whole, however many phrases it inserted.
+ *
+ * Refused unless the hop's own characters are the ones at the caret. Typing after a commit
+ * — or moving the caret away from it — puts something else there, and removing the hop
+ * from under it would delete text the user typed; the ordered stack that lets typed
+ * characters and hops unwind together is #4's, and until it exists this says so rather
+ * than guessing.
+ */
+function undoHop(): void {
+  const text = hops[hops.length - 1];
+  if (text === undefined || !view.prefix.endsWith(text)) {
+    status.set(
+      'idle',
+      text === undefined ? 'Nothing to undo.' : 'Nothing to undo at the caret.',
+    );
+    return;
+  }
+
+  hops.pop();
+  view.remove(text.length);
+  // Handed to the same path an edit takes: the graph on screen continued text that is no
+  // longer there, so it goes stale and unpressable while its replacement is fetched.
+  // Restoring the graph that accompanied the hop from cache instead — no round trip at
+  // all — is the other half of #4.
+  schedule(view.prefix);
 }
 
 function schedule(prefix: string): void {

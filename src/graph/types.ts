@@ -3,7 +3,10 @@ import type { PredictedToken } from '../prediction/types.ts';
 /** Vertical position in the grid. `spine` is the greedy path, on the home row. */
 export type SlotRow = 'upper' | 'spine' | 'lower';
 
-/** A fixed position in the grid. Depth is the column, i.e. how far right. */
+/**
+ * A fixed position in the grid. Depth is the column, i.e. how far right — and since a
+ * column is one hop, also how many hops this slot's key commits.
+ */
 export interface Slot {
   depth: number;
   row: SlotRow;
@@ -35,15 +38,23 @@ export interface GraphNode {
    * bit-identical to the prompt the model saw, or both the KV cache and re-rooting
    * break (DESIGN.md §12). Empty until `ready`.
    *
+   * The *whole path* from the root, not just this node's own phrase: one keypress commits
+   * every home-row node to its left as well as this one (DESIGN.md §8), so at depth 3
+   * this is three phrases' worth of text.
+   *
    * "Still" is the filtering part: what the user has already typed of this node's own
    * text is in `consumed` and has come off the front (DESIGN.md §7).
    */
   text: string;
   /**
-   * `text` as shown. Differs from `text` in two ways, both display-only: the leading
-   * space is dropped, and when the branch completes a word the user was part-way
-   * through typing, the typed part is carried into `carried` so the label reads as a
-   * whole word instead of a subword fragment.
+   * What the cell shows: this node's *own* phrase — one hop's worth — rather than the
+   * whole of `text`. The rest of the path is the home-row cells to its left, on screen
+   * already, which is what the grid geometry is for; printing it in every cell would
+   * repeat the first column's words in all four of them.
+   *
+   * Also differs from `text` in dropping the leading space, and in carrying a part-typed
+   * word into `carried` so the label reads as a whole word rather than the subword
+   * fragment the model produced.
    */
   label: string;
   /** Characters already in the buffer that the label needs to be readable. */

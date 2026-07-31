@@ -82,6 +82,24 @@ clauses (a hop committing 8 words undermines deterministic control, and latency 
 The free per-position `top_logprobs` tree is still kept — as the *skeleton*, never as visible
 labels.
 
+**Refinement, measured while implementing (issue #2).** The threshold on its own does not
+produce phrases with this model. Over a 16-token continuation, `llama-3.2-1b` put only 2 of 16
+positions above p=0.6; most sat between 0.11 and 0.36. A 0.6 cut therefore fires almost
+everywhere and every node came out one word long — formally "cut at uncertainty", practically
+useless.
+
+Resolved with a **word floor** (`minPhraseWords`, currently 3) rather than a lower threshold. A
+lower threshold would move the branch point to wherever the number happens to bite and would
+need re-tuning per model; a floor leaves the branch at the first genuine decision and stops
+binding by itself once a model is sharp enough. Cuts still land on uncertainty — confident
+positions inside the floor are skipped rather than cut at — so the mechanism is unchanged; only
+its minimum is. Node length is now bounded on both sides, for the same reason at each end:
+glanceability.
+
+This is the first concrete evidence for the §5 note that `1b` was a latency choice, not a
+quality one. Sizing up is issue #8, and the floor should be re-measured, not assumed, when it
+happens.
+
 ## 4. Backend — LM Studio, behind an adapter
 
 **Decided:** LM Studio, with all HTTP confined to a single `PredictionSource` module.

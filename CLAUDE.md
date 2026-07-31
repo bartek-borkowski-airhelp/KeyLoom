@@ -4,10 +4,16 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project status
 
-Milestone 1 is in (issue #1): Vite + TS scaffolded, and the buffer streams a live continuation
-as inline ghost text. `PredictionSource` is real and the assistant-prefill contract below is
-verified from inside the app. There is no graph, no hotkey grid and no expansion scheduler yet
-— the modules described under "Architecture" are the target shape, not the current one.
+Milestones 1 and 2 are in (issues #1, #2). The buffer streams a live continuation as inline
+ghost text; forks are cut out of the logprob stream into readable phrase nodes; three
+candidates render in the home-row column with live hotkeys; `⌥h`/`⌥y`/`⌥n` commit a whole
+phrase, and committing re-roots the tree rather than regenerating it. Every module named under
+"Architecture" now exists.
+
+It runs at **`maxDepth: 1`** — the degrade-safe configuration (see "Known risks"). Still to
+build: prefix-filtering the live graph while typing (#3), hop-granular undo (#4), depth beyond
+the first column (#5), priority scheduling across depths (#6), SVG edges and modifier-hold
+disclosure (#7).
 
 ```bash
 npm run dev        # Vite on :5173
@@ -148,25 +154,30 @@ keydown ──▶ InputRouter ──▶ BufferStore ──┬──▶ GraphStor
 ```
 
 - **InputRouter** — classifies each keydown into: plain character, `⌥`+grid-key (commit),
-  `⌥⌫` (undo hop), or modifier-only (reveal labels). Dispatches; owns no state.
+  `⌥⌫` (undo hop), or modifier-only (reveal labels). Dispatches; owns no state. Only the
+  commit chord is bound so far; undo is #4 and label disclosure is #7.
 - **BufferStore** — the text, plus the hop/edit undo stack. Single source of truth for what
-  the user has actually committed.
+  the user has actually committed. Not split out yet: `BufferView` holds the text, and the undo
+  stack arrives with #4.
 - **GraphStore** — the current tree: nodes, their grid slots, their hotkeys, and per-node
-  status (`candidate` → `expanding` → `ready`).
+  status (`candidate` → `expanding` → `ready`). A tree is stored against the exact buffer prefix
+  it continues, which is what makes "never bind a hotkey to a stale node" one comparison rather
+  than a discipline.
 - **ExpansionScheduler** — the hard part. Owns the serial request queue, priority ordering,
-  and cancellation.
+  and cancellation. Currently the depth-1 shape: spine, then window extension, then runners-up
+  in rank order. Priority across depths is #6.
 - **PredictionSource** — the only module that knows HTTP or LM Studio exists. Keep this
   boundary narrow: LM Studio, Ollama, and `llama-server` all speak OpenAI-shaped APIs, so
   swapping backends should be a base-URL change, not a refactor.
-- **Renderer** — CSS Grid for node placement, SVG overlay for edges.
+- **Renderer** — CSS Grid for node placement, SVG overlay for edges. `GraphView` builds its
+  cells once and only swaps their contents, so a slot is a fixed place in the DOM and not
+  something a render pass could reorder. Edges are #7.
 
 ### Fork detection
 
 A node accumulates streamed tokens and is cut where the model becomes genuinely uncertain —
-that is where a phrasing choice actually exists. Start with "top-1 probability below ~0.6",
-but treat the threshold as a tunable, and prefer entropy over the top-k once you're tuning
-seriously (entropy distinguishes "two good options" from "one good option and a long tail";
-top-1 alone cannot).
+that is where a phrasing choice actually exists. Lives in `src/graph/forks.ts`; every threshold
+it reads is a named value in `config.ts`.
 
 The alternatives at a cut point come free from `top_logprobs` — a single request yields the
 greedy spine *and* the fork candidates at every position along it. Requests are only spent
@@ -174,6 +185,28 @@ turning a candidate *token* into a readable *phrase*.
 
 Node labels must be human-readable phrases. Raw model tokens are subword fragments (`bec`,
 `ause`) and are never shown as labels — though they are perfectly good as the tree skeleton.
+Two rules keep fragments off the screen: a cut may only land on a word boundary, and an
+unexpanded candidate renders as `…` rather than as its opening token. The cost of the first is
+that a genuinely mid-word fork (`delayed` vs `delaying`) is skipped rather than offered — a
+missed branch is invisible, a fragment label is a broken instrument.
+
+**Measured: `llama-3.2-1b` is diffuse, and a probability threshold alone is not enough.** Over
+a 16-token continuation of `"The flight was delayed"`, only 2 of 16 positions had a top-1
+probability above 0.6 — most sat between 0.11 and 0.36. At the recommended 0.6 threshold that
+means a fork at nearly every position, and every node came out **one word long**, discarding
+the premise that a keypress is worth several words.
+
+The fix is `minPhraseWords` (currently 3) — a floor on how early a cut may land — rather than a
+lower threshold. The floor keeps the branch point at the first genuine decision instead of
+sliding it to wherever a tuned threshold happens to bite, and it stops binding by itself on a
+sharper model. Cuts still land on uncertainty: confident positions inside the floor are skipped,
+not cut at, so this is not a fixed chunk size. Re-measure the distribution before tuning any of
+this, and before sizing the model up (#8).
+
+`config.forkMetric` switches to entropy, which is the better instrument once tuning seriously:
+entropy distinguishes "two good options" from "one good option and a long tail" and top-1 alone
+cannot. It is estimated over the returned top-k only, so it reads low — which is the right
+direction to be wrong in, since it under-reports uncertainty rather than branching on noise.
 
 ### The hotkey grid
 
@@ -236,10 +269,11 @@ they're worth stating.
 ## Known risks
 
 - **The expansion scheduler is the highest-risk component** and was deliberately scoped into
-  the first milestone rather than deferred. Give it a `maxDepth` config knob: setting
-  `maxDepth: 1` degrades the app to a single-depth vertical slice that exercises the whole
-  loop without the scheduler's concurrency logic. Reach for that if the scheduler starts
-  eating the timeline — it's a one-line change, not a teardown.
+  the first milestone rather than deferred. The `maxDepth` knob is in `config.ts` and the app
+  currently ships at `maxDepth: 1` — the single-depth vertical slice, which exercises the whole
+  loop (fork detection, spatial layout, hotkey commit, re-rooting) without the scheduler's
+  concurrency logic. Build the deeper scheduler behind that knob so falling back stays a
+  one-line change rather than a teardown.
 - **Whole-tree addressing requires reading before pressing.** This is the accepted cost of
   committing multi-word paths in one keypress; progressive expansion is what makes it viable,
   by spending the user's ~300–500 ms of reading time on generation. If the tree ever finishes

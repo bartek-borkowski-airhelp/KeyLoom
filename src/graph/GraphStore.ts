@@ -140,13 +140,35 @@ interface Tree {
    * `maxDepth: 4` throwing those away discards most of the request budget for a commit
    * that changed nothing about them.
    *
-   * Stem equality is the whole check, and it is exact rather than heuristic: same
+   * Stem equality is the whole test, and it is exact rather than heuristic: same
    * absolute prompt means same continuation, so the phrase is as valid in this tree as
    * it was in the last one and still lands bit-identically in the buffer. Which also
    * means this needs no notion of *why* the tree changed — a regeneration that happens
-   * to reproduce a prompt keeps its expansion too.
+   * to reproduce a prompt keeps its expansion too. What the two trees need not agree on
+   * is where they split that prompt, which is why this holds absolute text rather than
+   * branches; see `Expansion` and `adopt`.
    */
-  inherited: Map<string, Branch>;
+  inherited: Map<string, Expansion>;
+}
+
+/**
+ * An expansion some tree has already paid for, in the only terms that outlive the tree:
+ * the absolute prompt it continues — the stem it is keyed by — and the absolute text it
+ * puts in the buffer.
+ *
+ * Deliberately not a `Branch`. A branch splits that text into the path before its column
+ * and the column's own phrase, and *where* it splits is a fact about the tree holding it,
+ * not about the expansion: a keystroke moves the split one character right, and a commit
+ * moves it a whole phrase left, while the stem stays the same string either way. Carrying
+ * the old split into the new tree would leave `base + own` no longer reconstructing the
+ * prompt, and the difference is text already at the caret — committed a second time, and
+ * printed in the cell that promised it. So only the absolute text is kept, and the
+ * adopting tree re-splits it at its own base.
+ */
+interface Expansion {
+  /** `prefix + base + own` of the branch this came from: what a press would insert. */
+  text: string;
+  promoted: Continuation | null;
 }
 
 export class GraphStore {
@@ -581,35 +603,66 @@ function setAlternatives(
     // Whatever tree paid for this prompt, the phrase it bought is a continuation of it,
     // so it is as valid here as it was there. Re-rooting is where this pays: the columns
     // past a commit shift left with their expansions intact.
-    const inherited = tree.inherited.get(stem);
     tree.branches.set(
       key,
-      inherited
-        ? // `base` is relative to the tree's prefix and the prefix has moved, so it is
-          // taken from this tree. `own` is the column's own text and needs no adjusting.
-          { ...inherited, slot, base }
-        : {
-            slot,
-            status: 'candidate',
-            base,
-            own: lead + alternative.token,
-            fragment: true,
-            stem,
-            promoted: null,
-          },
+      adopt(tree, slot, base, stem) ?? {
+        slot,
+        status: 'candidate',
+        base,
+        own: lead + alternative.token,
+        fragment: true,
+        stem,
+        promoted: null,
+      },
     );
   });
+}
+
+/**
+ * Take over an expansion already paid for at this stem, re-split at this tree's own base,
+ * or null if nothing has continued this prompt.
+ *
+ * The re-split is the whole of it, and it is exact rather than a best effort. Both trees
+ * built the same stem as *their* absolute base followed by the branch's opening token, so
+ * this tree's base is a prefix of the stem, which is a prefix of the text the expansion
+ * puts in the buffer. Cutting that text at this base therefore yields precisely the part
+ * this column still owes — whether the base grew because the user typed into the phrase,
+ * or shrank because a commit moved the tree's prefix past it.
+ */
+function adopt(tree: Tree, slot: Slot, base: string, stem: string): Branch | null {
+  const inherited = tree.inherited.get(stem);
+  const absoluteBase = tree.prefix + base;
+  // Belt and braces: the invariant above makes this hold by construction, and if it ever
+  // stops holding the slot is worth a fresh request rather than a mis-split commit.
+  if (!inherited?.text.startsWith(absoluteBase)) return null;
+
+  return {
+    slot,
+    status: 'ready',
+    base,
+    own: inherited.text.slice(absoluteBase.length),
+    fragment: false,
+    stem,
+    // Absolute already — a promoted tail names the prompt it continues, and that prompt
+    // is a fact about the model's output rather than about either tree.
+    promoted: inherited.promoted,
+  };
 }
 
 /**
  * Every expansion these trees have paid for, keyed by the prompt that bought it. Later
  * trees win, though a collision means two identical prompts and so identical phrases.
  */
-function expansionsOf(...trees: Array<Tree | null>): Map<string, Branch> {
-  const expansions = new Map<string, Branch>();
+function expansionsOf(...trees: Array<Tree | null>): Map<string, Expansion> {
+  const expansions = new Map<string, Expansion>();
   for (const tree of trees) {
-    for (const branch of tree?.branches.values() ?? []) {
-      if (branch.stem !== null && branch.status === 'ready') expansions.set(branch.stem, branch);
+    if (!tree) continue;
+    for (const branch of tree.branches.values()) {
+      if (branch.stem === null || branch.status !== 'ready') continue;
+      expansions.set(branch.stem, {
+        text: tree.prefix + branch.base + branch.own,
+        promoted: branch.promoted,
+      });
     }
   }
   return expansions;

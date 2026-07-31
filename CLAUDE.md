@@ -292,6 +292,9 @@ they're worth stating.
   request budget. Both halves of the subtree survive: the columns re-cut from the promoted
   tokens for free, and their off-row expansions are adopted by stem — an expansion is a
   continuation of an absolute prompt, so it belongs to whichever tree asks the same prompt.
+  What it does not carry over is where that prompt *splits* into path-so-far and own phrase:
+  that is a fact about the tree holding it, not about the expansion, so an adopted one is
+  re-split at its new base. Carrying the old split commits text already at the caret twice.
 - **Undo is hop-granular.** One `⌥⌫` removes one whole commit — at depth 3, three phrases of it
   — because a hop is one decision however many characters it inserted. Plain `⌫` still deletes
   one character. Typed characters and hops share one ordered undo stack, and restoring a hop's

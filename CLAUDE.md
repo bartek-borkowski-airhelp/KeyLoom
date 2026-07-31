@@ -13,11 +13,13 @@ their expansions intact. Typing steers the graph instead of destroying it: a typ
 prefix-filters the live tree with no request, and the surviving branches stay pressable and
 commit only what has not been typed yet. `⌥⌫` reverses the last action off one ordered stack
 shared by hops and typed characters, and restores the graph that accompanied that state from
-cache rather than regenerating it. Every module named under "Architecture" now exists.
+cache rather than regenerating it. Requests are ordered by what they are worth rather than run
+in phases: window extensions and off-row expansions compete for the one serial slot and are
+interleaved by the column each one serves, so the shallow keys light first and the grid is
+pressable from the first request on. Every module named under "Architecture" now exists.
 
-Still to build: priority scheduling across depths (#6), SVG edges and modifier-hold disclosure
-(#7). `maxDepth: 1` remains the degrade-safe fallback and a one-line change (see "Known
-risks").
+Still to build: SVG edges and modifier-hold disclosure (#7). `maxDepth: 1` remains the
+degrade-safe fallback and a one-line change (see "Known risks").
 
 ```bash
 npm run dev        # Vite on :5173
@@ -179,10 +181,17 @@ keydown ──▶ InputRouter ──▶ BufferStore ──┬──▶ GraphStor
   steered it onto — bounded and insertion-ordered, so a buffer that comes *back* to either
   gets its whole graph back rather than paying for it twice, which is what makes undo instant.
 - **ExpansionScheduler** — the hard part. Owns the serial request queue, priority ordering,
-  and cancellation. The order: the spine window (which is the whole home row, since the columns
-  are cut out of one token run), extending it while it is short of a phrase or a column, then
-  the off-row alternatives shallowest-first. Interleaving those two, and prioritising across
-  depths rather than walking them in order, is #6.
+  and cancellation. Two kinds of work compete for the one in-flight slot: extending the spine
+  *window* (which is the whole home row, since the columns are cut out of one token run) and
+  *expanding* an off-row branch into a phrase. They are ranked together, not run in phases —
+  by the column each serves, shallowest first; window before alternatives inside a column,
+  since a column that is still growing has no readable phrase at all; then most probable
+  first. So `⌥Y`/`⌥N` light before the window is extended for column 3, which is the point:
+  the request budget is spent in the order the user's eye moves. The queue is re-derived after
+  every request, because extending the window plants columns whose branches did not exist a
+  request ago. A run that spends nothing on a slot — an empty stream, a phrase that never
+  reached a word boundary — does not ask again in that run; the branch is simply owed a
+  request the next time round.
 - **PredictionSource** — the only module that knows HTTP or LM Studio exists. Keep this
   boundary narrow: LM Studio, Ollama, and `llama-server` all speak OpenAI-shaped APIs, so
   swapping backends should be a base-URL change, not a refactor.
@@ -335,11 +344,18 @@ they're worth stating.
   whole loop (fork detection, spatial layout, hotkey commit, re-rooting) with only the first
   column. Keep the fallback a one-line change rather than a teardown: ask `clampDepth` for the
   depth rather than reading the config, and don't let a column's existence be assumed anywhere.
-  Measured cost of the full grid, cold, against `llama-3.2-1b` on `"The flight was"`: **7
-  serialized requests — 1 for the window and 6 for the off-row expansions.** One 16-token window
-  covered all four home-row columns, which is the whole point of slicing them out of one run. A
-  commit at depth 3 then cost 2 requests to refill the window, with the shifted columns' own
-  expansions adopted rather than refetched. Budget by the off-row slots, not by the depth.
+  Measured cost of the full grid, cold, against `llama-3.2-1b` on `"The flight was delayed "`:
+  **8 serialized requests — 1 for the window and 7 for the off-row expansions — 1169 ms to 11
+  of 12 slots, with 4 of them pressable at 244 ms.** One 16-token window covered all four
+  home-row columns, which is the whole point of slicing them out of one run. A commit at
+  depth 3 then cost 2 requests and 326 ms, with the shifted columns' own expansions adopted
+  rather than refetched. Budget by the off-row slots, not by the depth.
+
+  Every run logs its own version of that to the console (`[keyloom] tree after commit — …`)
+  with the time each hotkey went live, so the numbers above are re-measurable in one keystroke
+  rather than in a profiling session. `config.slowRequestMs` — settable live as
+  `keyloom.config.slowRequestMs = 400` — puts an artificial delay in front of every request,
+  which is the only way to *watch* the ordering on a backend that answers in 47 ms.
 - **Whole-tree addressing requires reading before pressing.** This is the accepted cost of
   committing multi-word paths in one keypress; progressive expansion is what makes it viable,
   by spending the user's ~300–500 ms of reading time on generation. If the tree ever finishes

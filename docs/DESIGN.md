@@ -243,6 +243,24 @@ binds only once its node is a real phrase.**
 buy depth (only two phrasings on offer undercuts the whole motivation); token-only deep tree
 (one request, but unreadable labels — contradicts §3).
 
+**Refinement, measured while implementing (issue #6).** "In priority order" turns out to name
+two orderings, and only one of them is this one. The obvious reading — finish the spine, then
+expand the branches shallowest-first — spends its first requests extending the window into
+columns 3 and 4, which are the last two columns the user reads and the ones a commit at
+column 1 throws away. So window extensions and branch expansions are ranked *against each
+other*, by the column each one serves: shallowest first, the window before the alternatives
+inside a column (a column still growing has no readable phrase at all, so it owns the home-row
+key), then the most probable alternative. The queue is re-derived after every request, because
+extending the window plants columns whose branches did not exist a request ago.
+
+Measured cold on `"The flight was delayed "`: 8 serialized requests, 1169 ms to 11 of the 12
+slots — but 4 slots pressable at 244 ms off the first request, and column 1's two alternatives
+live by 511 ms, inside the reading window §8 asks for. A commit at column 3 then re-rooted in
+326 ms and 2 requests. The full tree is therefore *slower* than the 560 ms sketched above and
+the instrument is not, which is the distinction progressive expansion exists to draw — so the
+timeline is now instrumented per run rather than argued for, and `config.slowRequestMs` slows
+the backend on purpose, since an ordering is invisible when every request lands in 47 ms.
+
 ## 10. Keymap — positional grid, right hand
 
 **Decided:** keyboard column = graph depth, keyboard row = vertical position. The graph

@@ -61,6 +61,7 @@ import type {
   GraphSnapshot,
   Hop,
   NodeStatus,
+  PendingExpansion,
   Slot,
   SlotRow,
 } from './types.ts';
@@ -99,6 +100,14 @@ interface Branch {
    * loosely.
    */
   fragment: boolean;
+  /**
+   * What the model gave this branch's opening token at the fork it was cut from. 1 on a
+   * home-row node, which is the greedy path and so certain by construction.
+   *
+   * Kept because it is what ranks one pending expansion against another inside a column
+   * (DESIGN.md §9): a request spent on the likelier phrasing lights the likelier press.
+   */
+  probability: number;
   /**
    * The absolute prompt whose continuation this branch's phrase is: the buffer prefix,
    * the path before this column, and this column's opening token. Null on a home-row
@@ -143,10 +152,15 @@ interface Tree {
   /** True once the scheduler has stopped extending the window. */
   spineSealed: boolean;
   /**
-   * True when the last column the chain reached ran out of window rather than ending at
-   * a real stop — i.e. more tokens would buy more columns. What `needsMoreSpine` reads.
+   * The column more tokens would buy, or null when the chain ended at a real stop and
+   * further tokens would only extend material past the last column the grid can address.
+   *
+   * A depth rather than a flag, because the scheduler prices this against the expansions
+   * it is competing with, and what it is competing for is a column (DESIGN.md §9): a
+   * window that would finish column 2 outranks an alternative in column 3 and loses to one
+   * in column 1. What `spineFrontier` reads.
    */
-  windowShort: boolean;
+  frontier: number | null;
   /** Whether the spine came from a promoted tail rather than a fresh request. */
   reRooted: boolean;
   branches: Map<string, Branch>;
@@ -254,7 +268,7 @@ export class GraphStore {
       tail,
       source: [...usable],
       spineSealed: false,
-      windowShort: false,
+      frontier: null,
       reRooted: usable.length > 0,
       branches: new Map(),
       // Both the tree being replaced and the one still holding the screen, since those
@@ -374,14 +388,16 @@ export class GraphStore {
   }
 
   /**
-   * Whether more tokens would buy more home row: either the column being cut is still
-   * growing, or there are columns left in the grid and the window ran out before them.
-   * False means the chain ended at a real stop, and further tokens would only extend
-   * material past the last column the grid can address.
+   * The column another window request would buy, or null if none would.
+   *
+   * Either the column being cut is still growing, or there are columns left in the grid
+   * and the window ran out before them. Null means the chain ended at a real stop — or
+   * that the window has been sealed, after which no further tokens are coming whatever
+   * the chain would have done with them.
    */
-  needsMoreSpine(): boolean {
-    if (!this.tree || this.tree.spineSealed) return false;
-    return this.tree.windowShort;
+  spineFrontier(): number | null {
+    if (!this.tree || this.tree.spineSealed) return null;
+    return this.tree.frontier;
   }
 
   /**
@@ -401,7 +417,32 @@ export class GraphStore {
    */
   complete(): boolean {
     if (!this.tree || this.tree.typed !== '') return false;
-    return !this.needsMoreSpine() && this.pendingExpansions().length === 0;
+    return this.spineFrontier() === null && this.pendingExpansions().length === 0;
+  }
+
+  /**
+   * How many slots are pressable at this instant.
+   *
+   * What the tree is *worth* right now, which is the quantity progressive expansion exists
+   * to grow: a hotkey goes live the moment its node reads as a phrase, so this climbs with
+   * every request that lands rather than stepping from nothing to everything at the end
+   * (DESIGN.md §9). The scheduler records it against each request, which is what turns the
+   * §9 timeline from a sketch into a measurement.
+   *
+   * The same test `commit` makes, so it counts exactly the keys that would fire — a `ready`
+   * branch the typing has filtered off screen is not one of them.
+   */
+  liveSlots(): number {
+    const tree = this.visible();
+    if (!tree) return 0;
+
+    const depth = clampDepth(config.maxDepth);
+    let live = 0;
+    for (const branch of tree.branches.values()) {
+      if (branch.slot.depth > depth || branch.status !== 'ready') continue;
+      if (matchBranch(tree, branch)?.remainder) live++;
+    }
+    return live;
   }
 
   appendSpineToken(token: PredictedToken): void {
@@ -410,50 +451,53 @@ export class GraphStore {
     this.recut();
   }
 
-  /** No more spine tokens are coming. Whatever is cut now is what the user reads. */
+  /**
+   * No more spine tokens are coming. Whatever is cut now is what the user reads.
+   *
+   * Called the moment the window stops being worth a request rather than at the end of a
+   * run, because sealing is what makes a column that ran out mid-phrase *readable*: it is
+   * cut back to its last whole word and its home-row key goes live. Deferring it until the
+   * off-row expansions had finished would leave the likeliest press in the grid pulsing
+   * `…` while requests were spent on its alternatives.
+   */
   sealSpine(): void {
-    if (!this.tree) return;
+    if (!this.tree || this.tree.spineSealed) return;
     this.tree.spineSealed = true;
     this.recut();
   }
 
   /**
-   * Branches still waiting to be turned into readable phrases, in the order they
-   * should be spent requests on: shallowest column first, and within a column the more
-   * probable alternative first.
+   * Branches still waiting to be turned into readable phrases — the work the scheduler
+   * has to rank, with the stem that identifies each one and the probability that prices
+   * it (DESIGN.md §9).
    *
-   * Shallowest first because a shallow slot is the likelier press — it is the smaller
-   * commitment and the one the eye reaches first — and because it is the one a `⌥h` would
-   * re-root onto, where an already-expanded alternative survives the commit. Interleaving
-   * this with the window growing, instead of running strictly after it, is issue #6.
+   * Listed shallowest first and, inside a column, most probable first, which is the order
+   * they *would* be spent in with nothing else competing. It is not the whole ordering,
+   * though: window extensions compete for the same serial slot and are interleaved with
+   * these by the column each one serves, so the scheduler ranks the two together rather
+   * than draining this list.
+   *
+   * Re-derived per request rather than snapshotted, because the set moves while a run is
+   * in flight: extending the window plants columns that did not exist, and typing retires
+   * branches that no longer match.
    */
-  pendingExpansions(maxDepth = clampDepth(config.maxDepth)): Slot[] {
+  pendingExpansions(maxDepth = clampDepth(config.maxDepth)): PendingExpansion[] {
     if (!this.tree) return [];
-    const pending: Slot[] = [];
+    const pending: PendingExpansion[] = [];
     for (let depth = 1; depth <= maxDepth; depth++) {
       for (const row of SIBLING_ROWS) {
         const branch = this.tree.branches.get(slotKey({ depth, row }));
-        if (branch?.status !== 'candidate') continue;
+        if (branch?.status !== 'candidate' || branch.stem === null) continue;
         // Never spend a request on a branch the typing has already filtered off screen. It
         // could not be shown or pressed even if it landed, and every column past the one
         // the user has typed into is in that state — which at depth 4 is most of the grid,
         // and requests are a serial resource (DESIGN.md §9). The branch stays in the tree:
         // one backspace makes it reachable again, and then it is worth asking for.
         if (!matchBranch(this.tree, branch)) continue;
-        pending.push(branch.slot);
+        pending.push({ slot: branch.slot, stem: branch.stem, probability: branch.probability });
       }
     }
     return pending;
-  }
-
-  /**
-   * The prompt that turns a candidate token into a readable phrase: the buffer, the path
-   * to this column, the text this column's branches share, then the branch's own opening
-   * token. This is also exactly the text the node will commit up to that point, which is
-   * what lets the expansion's leftover tokens be promoted on commit.
-   */
-  expansionPrompt(slot: Slot): string | null {
-    return this.tree?.branches.get(slotKey(slot))?.stem ?? null;
   }
 
   markExpanding(slot: Slot): void {
@@ -470,16 +514,21 @@ export class GraphStore {
    * fragment seed (`bec`) is carried on until the word closes (`because of`) — the
    * cut rules in `forks.ts` guarantee the result lands on a word boundary, which is
    * what keeps subword fragments off the screen.
+   *
+   * Reports whether the slot actually lit. A request can land in full and still buy
+   * nothing — see below — and the scheduler's timeline is only worth reading if it says
+   * so, since "twelve requests spent" and "twelve slots bought" are the two numbers the
+   * §9 budget is the ratio of.
    */
-  resolveExpansion(slot: Slot, continuation: Continuation): void {
+  resolveExpansion(slot: Slot, continuation: Continuation): boolean {
     const tree = this.tree;
     const branch = tree?.branches.get(slotKey(slot));
-    if (!tree || !branch) return;
+    if (!tree || !branch) return false;
     // A phrase belongs to the prompt it was generated from, and a slot is not that
     // prompt: a re-cut can retire a branch and put a different one in the same slot
     // while its request is in flight. The stem is the identity, so compare it rather
     // than trusting the slot to have stayed still.
-    if (branch.stem !== continuation.prompt) return;
+    if (branch.stem !== continuation.prompt) return false;
 
     // The node's own phrase is only this column's text — the path before it belongs to
     // the home-row nodes a press would commit on the way here, and spends none of this
@@ -501,7 +550,7 @@ export class GraphStore {
     if (phrase.text === '') {
       branch.status = 'candidate';
       this.notify();
-      return;
+      return false;
     }
 
     branch.own += phrase.text;
@@ -512,6 +561,33 @@ export class GraphStore {
       continuation.tokens.slice(phrase.end),
     );
     this.notify();
+    return true;
+  }
+
+  /**
+   * Hand back every slot a cancelled run left mid-request.
+   *
+   * The same argument `copyTree` makes about a tree leaving the screen, and it applies just
+   * as hard to one that stays: a request belongs to the run that issued it, so once that run
+   * is superseded nothing will ever deliver into the slot it marked. Left `expanding`, the
+   * slot pulses `…` at a hotkey that can never fire — and worse, it is no longer *pending*,
+   * so the run that replaces this one skips it and the column is short a phrase for good.
+   * The tree is untouched otherwise; the branch is simply owed a request again.
+   *
+   * This is the common case while typing, not an edge one: every keystroke inside a word
+   * cancels a run that is usually mid-expansion, and the run behind it refines the very same
+   * tree.
+   */
+  releaseExpanding(): void {
+    let released = false;
+    for (const tree of [this.tree, this.shown]) {
+      for (const branch of tree?.branches.values() ?? []) {
+        if (branch.status !== 'expanding') continue;
+        branch.status = 'candidate';
+        released = true;
+      }
+    }
+    if (released) this.notify();
   }
 
   /** Give up on a branch: the slot stays visible and stays unpressable. */
@@ -679,7 +755,7 @@ export class GraphStore {
     /** Path text of the columns before this one. */
     let base = '';
     let planted = 0;
-    tree.windowShort = false;
+    tree.frontier = null;
 
     // A re-cut can retire a branch — typing narrows which alternatives are worth a slot —
     // and one backspace brings it straight back. Fold what this tree has already paid for
@@ -703,7 +779,8 @@ export class GraphStore {
       // absent rather than showing a fragment, which at depth 1 is the graph holding the
       // previous tree on screen and deeper is a slot waiting to fill.
       if (phrase.text === '') {
-        tree.windowShort = !phrase.settled;
+        // More tokens would buy the column that isn't there — the next one along.
+        if (!phrase.settled) tree.frontier = planted + 1;
         break;
       }
 
@@ -717,14 +794,17 @@ export class GraphStore {
         base,
         own: phrase.text,
         fragment: false,
+        probability: 1,
         stem: null,
         promoted: promote(tree.prefix + base + phrase.text, tokens.slice(phrase.end)),
       });
       setAlternatives(tree, planted, base, tokens, phrase);
 
-      // This column is still growing, so where the next one starts isn't known yet.
+      // This column is still growing, so where the next one starts isn't known yet — and
+      // more tokens would buy *this* column rather than the next, which is what makes the
+      // frontier a depth: it is the column the window is currently paying for.
       if (!settled) {
-        tree.windowShort = true;
+        tree.frontier = planted;
         break;
       }
       // The model started a new paragraph. A phrase never crosses a line break, and
@@ -786,12 +866,13 @@ function setAlternatives(
     // past a commit shift left with their expansions intact.
     tree.branches.set(
       key,
-      adopt(tree, slot, base, stem) ?? {
+      adopt(tree, slot, base, stem, alternative.probability) ?? {
         slot,
         status: 'candidate',
         base,
         own: lead + alternative.token,
         fragment: true,
+        probability: alternative.probability,
         stem,
         promoted: null,
       },
@@ -810,7 +891,13 @@ function setAlternatives(
  * this column still owes — whether the base grew because the user typed into the phrase,
  * or shrank because a commit moved the tree's prefix past it.
  */
-function adopt(tree: Tree, slot: Slot, base: string, stem: string): Branch | null {
+function adopt(
+  tree: Tree,
+  slot: Slot,
+  base: string,
+  stem: string,
+  probability: number,
+): Branch | null {
   const inherited = tree.inherited.get(stem);
   const absoluteBase = tree.prefix + base;
   // Belt and braces: the invariant above makes this hold by construction, and if it ever
@@ -823,6 +910,11 @@ function adopt(tree: Tree, slot: Slot, base: string, stem: string): Branch | nul
     base,
     own: inherited.text.slice(absoluteBase.length),
     fragment: false,
+    // This tree's own reading of the fork, not the one the expansion was bought under: the
+    // adopted phrase is the same text either way, but what it is worth *here* is a fact
+    // about this tree's distribution. It only ranks pending work, and an adopted branch is
+    // already `ready`, so this is the harmless half of the re-split.
+    probability,
     stem,
     // Absolute already — a promoted tail names the prompt it continues, and that prompt
     // is a fact about the model's output rather than about either tree.

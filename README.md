@@ -9,7 +9,7 @@ that fall out of them.
 
 ## Current state
 
-Milestones 1 and 2 (issues #1, #2): the whole instrument, at a single depth. Type, and three
+Milestones 1–3 (issues #1, #2, #3): the whole instrument, at a single depth. Type, and three
 candidate phrasings appear to the right of the buffer, each with a live hotkey. Press one and
 the phrase commits and the next three appear.
 
@@ -28,9 +28,26 @@ finger), `Y` (reach up) or `N` (reach down). Slots are positional: a key always 
 place in the grid, never a particular phrase, and an empty slot stays empty rather than being
 back-filled.
 
+Typing steers the graph rather than dismissing it. Type `d` and the `delayed` branch survives
+instantly, with no round trip — it still prefix-matches — while the ones that don't disappear:
+
+```
+ The flight was d          ┌─────────────────────┐
+              elayed…      │ ⌥Y                  │   ← "diverted" no longer matches;
+        (ghost, = ⌥H)      ├─────────────────────┤     its slot stays empty
+                           │ ⌥H  delayed for 2   │   ← "d" dimmed: you already typed it
+                           ├─────────────────────┤
+                           │ ⌥N                  │
+                           └─────────────────────┘
+```
+
+`⌥H` now commits `elayed for 2 hours` — the remainder only. The regeneration for the new
+prefix runs behind all this and swaps in when it lands, so the graph never blinks empty while
+a branch still matches.
+
 Running at `maxDepth: 1`, the degrade-safe configuration — see `docs/DESIGN.md` §13. Not yet
-built: prefix-filtering the graph while typing (#3), hop-granular undo (#4), depth beyond the
-first column (#5), priority scheduling across depths (#6), SVG edges and hold-to-reveal (#7).
+built: hop-granular undo (#4), depth beyond the first column (#5), priority scheduling across
+depths (#6), SVG edges and hold-to-reveal (#7).
 
 ## Running it
 

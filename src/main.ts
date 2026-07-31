@@ -141,11 +141,16 @@ function schedule(prefix: string): void {
     return;
   }
 
-  // The live graph is deliberately left on screen — dimmed, and with its hotkeys
-  // refused — until the replacement lands. Blanking it on each keystroke is the
-  // passive-autocomplete flicker the project exists to replace (DESIGN.md §7).
-  // Prefix-filtering it into live branches instead is issue #3.
-  paint();
+  // Steer the live graph onto the new buffer instead of invalidating it: branches that
+  // still prefix-match stay on screen and stay pressable with no round trip, and commit
+  // only what has not been typed yet. Blanking on each keystroke — or leaving the whole
+  // tree up but refusing it — is the passive-autocomplete flicker the project exists to
+  // replace (DESIGN.md §7). The repaint comes from the store, which notifies.
+  //
+  // Regeneration still runs, behind it. It is debounced so that outrunning the model
+  // costs nothing but filtering, and it swaps in only once it has a phrase to show, so
+  // nothing under the user's fingers moves while it is in flight.
+  graph.filter(prefix);
   debounceTimer = window.setTimeout(() => scheduler.run(prefix), config.debounceMs);
 }
 

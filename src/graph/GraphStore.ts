@@ -791,8 +791,24 @@ function toNode(tree: Tree, branch: Branch, prefix: string): GraphNode | null {
   };
 }
 
+/**
+ * A tail worth re-rooting onto, or null.
+ *
+ * A tail that *opens* on a line break is worth nothing, and worse than nothing: a phrase
+ * never crosses a break, so the tree it seeds cuts an empty phrase at token 0 and settles
+ * there — no column, and `windowShort` false, so nothing ever asks for more. The graph
+ * would go blank and stay blank while the status line reported a free re-root. It cannot
+ * be salvaged by dropping the break either, since the tokens past it continue a prompt
+ * with the break in it, not the buffer. So it is refused, and the commit pays for a
+ * window from the new prefix like any other.
+ *
+ * Not an edge case: a column cut at a break ends *at* the break token, so the tail past
+ * it begins there by construction (DESIGN.md §12).
+ */
 function promote(prompt: string, tokens: PredictedToken[]): Continuation | null {
-  return tokens.length >= config.minPromotedTokens ? { prompt, tokens } : null;
+  if (tokens.length < config.minPromotedTokens) return null;
+  if (tokens[0]?.token.includes('\n')) return null;
+  return { prompt, tokens };
 }
 
 /**

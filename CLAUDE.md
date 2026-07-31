@@ -302,7 +302,9 @@ they're worth stating.
 - **A phrase never crosses a line break.** Not at a cut, not at token 0 of an expansion, and
   not as a branch's opening token: a newline is the model proposing a new paragraph, so a node
   that would offer one offers nothing instead. Easy hole to reopen — the checks live at three
-  places in `forks.ts` because a token run can *begin* at a break.
+  places in `forks.ts` because a token run can *begin* at a break. A fourth is in `promote`:
+  a tail that begins at a break is refused rather than re-rooted onto, because the tree it
+  seeds cuts to nothing, settles there, and so never asks for the window it needs.
 - **The prompt prefix is append-only during a composition.** See the caching note above.
 - **In-flight requests are cancelled on buffer change.** Use `AbortController`. Because
   requests are serialized, an un-cancelled stale request delays every live one behind it.

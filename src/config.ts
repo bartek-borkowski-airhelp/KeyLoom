@@ -4,8 +4,16 @@
  * `llama-server` is meant to be a base-URL change, not a refactor (DESIGN.md §4).
  */
 export const config = {
-  /** OpenAI-shaped API root. LM Studio's default. */
-  baseUrl: 'http://localhost:1234/v1',
+  /**
+   * OpenAI-shaped API root, reached through the dev-server proxy declared in
+   * `vite.config.ts`. It is a same-origin path rather than `http://localhost:1234`
+   * because LM Studio serves no CORS headers, so a browser blocks the direct call
+   * even while `curl` succeeds — see the comment in `vite.config.ts`.
+   *
+   * The backend host lives in the proxy `target`. Changing backends is still a
+   * one-line change; it's just that line rather than this one.
+   */
+  baseUrl: '/api/model/v1',
 
   /**
    * A *base* (non-instruct) GGUF. Instruct models answer text instead of continuing

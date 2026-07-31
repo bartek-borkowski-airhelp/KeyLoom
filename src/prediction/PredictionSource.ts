@@ -161,10 +161,18 @@ export class PredictionSource {
       });
     } catch (cause) {
       if (isAbort(cause)) throw cause;
+
+      // A CORS block and a dead server are indistinguishable here — both arrive as
+      // a bare TypeError with no status. If the base URL is absolute, CORS is the
+      // likelier of the two, since LM Studio serves no Access-Control-Allow-Origin
+      // and rejects the preflight outright.
+      const crossOrigin = /^https?:\/\//.test(this.baseUrl);
       throw new PredictionError(
         'unreachable',
         `Could not reach the model server at ${this.baseUrl}.`,
-        'Start it with: export PATH="$HOME/.lmstudio/bin:$PATH" && lms server start',
+        crossOrigin
+          ? 'This is usually CORS, not a dead server — LM Studio sends no CORS headers. Route it through the vite.config.ts proxy, or start the server with: lms server start --cors'
+          : 'Start it with: export PATH="$HOME/.lmstudio/bin:$PATH" && lms server start',
       );
     }
 

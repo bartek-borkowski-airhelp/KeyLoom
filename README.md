@@ -41,6 +41,20 @@ npm run app     # open -na "Google Chrome" --args --app=http://localhost:5173
 chrome shortcuts still exist, but `⌥`-based bindings (which is all KeyLoom uses) are fully
 interceptable. Plain `npm run dev` in a normal tab works identically for development.
 
+### Why the model server is proxied
+
+The app calls `/api/model/v1`, not `http://localhost:1234/v1`. LM Studio sends no
+`Access-Control-Allow-Origin` header and answers the CORS preflight with a 400, so a browser
+blocks every direct call from :5173 — even though `curl` and any Node script succeed, which
+makes it look like the app is broken while the server "reports as working". `vite.config.ts`
+proxies the request so it stays same-origin.
+
+`lms server start --cors` is the alternative, but its own help text warns that it lets *any*
+website you visit reach the server, so the proxy is the default. The proxy costs 2-4 ms and
+streams through without buffering (measured: chunks arriving ~7 ms apart).
+
+To point at a different backend, change `target` in `vite.config.ts`.
+
 ## Reading the status bar
 
 `Warm (prefix cache hit)` with a **TTFT of 10-30 ms** is the healthy state, and the whole
@@ -69,6 +83,7 @@ Positions where top-1 drops below 0.6 are logged to the console as `forks`.
 ## Layout
 
 ```
+vite.config.ts                 dev-server proxy to the model server (see CORS note above)
 src/
   config.ts                    base URL, model id, decoding params — the only place they live
   prediction/

@@ -94,6 +94,17 @@ Measured behaviour of the three framings, same buffer `"The flight was delayed"`
 Never send `role: "user"`, and never use `/v1/completions` — it silently returns
 `logprobs: null` rather than erroring, so the failure is easy to miss.
 
+**LM Studio serves no CORS headers**, and answers the preflight with a 400. So the request
+above works from `curl` and from Node but is blocked from the browser — a failure that looks
+like a dead server while LM Studio's own UI reports everything healthy. The app therefore calls
+`/api/model/v1` and `vite.config.ts` proxies it, keeping the request same-origin. Don't "fix"
+`config.baseUrl` back to an absolute `http://localhost:1234` URL; that reintroduces the block.
+
+**LM Studio also substitutes the loaded model** when the requested id doesn't resolve, and
+answers `200` with no warning. Since serving an instruct model in place of a base one corrupts
+fork placement without erroring anywhere, the served model is read back off the stream and a
+mismatch is surfaced in the UI.
+
 ## Measured latency baselines
 
 Streaming, `max_tokens: 16`, `temperature: 0`. Reproduce with a script under

@@ -236,15 +236,21 @@ export class GraphStore {
    *
    * `tail` is the buffer's text after the caret, the baseline every later filter is
    * measured against.
+   *
+   * `typed` is the buffer's text past `prefix` — the fragment `healPrompt` cut off the end
+   * so the model would be sent a prompt it can tokenize. The tree opens already steered
+   * onto the real buffer rather than being marked stale for a keystroke, and everything
+   * downstream reads it as what it is: characters that are in the buffer, in real text,
+   * that no branch should offer to type again.
    */
-  open(prefix: string, tail: string, seed?: Continuation | null): void {
+  open(prefix: string, tail: string, seed?: Continuation | null, typed = ''): void {
     const outgoing = this.tree;
     if (outgoing) this.stash(outgoing);
     if (outgoing && hasVisibleNode(outgoing)) this.shown = outgoing;
     const usable = seed && seed.prompt === prefix ? seed.tokens : [];
     this.tree = {
       prefix,
-      typed: '',
+      typed,
       tail,
       source: [...usable],
       spineSealed: false,
@@ -427,7 +433,14 @@ export class GraphStore {
     for (let depth = 1; depth <= maxDepth; depth++) {
       for (const row of SIBLING_ROWS) {
         const branch = this.tree.branches.get(slotKey({ depth, row }));
-        if (branch?.status === 'candidate') pending.push(branch.slot);
+        if (branch?.status !== 'candidate') continue;
+        // Never spend a request on a branch the typing has already filtered off screen. It
+        // could not be shown or pressed even if it landed, and every column past the one
+        // the user has typed into is in that state — which at depth 4 is most of the grid,
+        // and requests are a serial resource (DESIGN.md §9). The branch stays in the tree:
+        // one backspace makes it reachable again, and then it is worth asking for.
+        if (!matchBranch(this.tree, branch)) continue;
+        pending.push(branch.slot);
       }
     }
     return pending;

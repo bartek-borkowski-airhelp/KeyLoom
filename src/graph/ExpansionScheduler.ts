@@ -73,15 +73,41 @@ export class ExpansionScheduler {
    * itself, bit-identically, so they are still exactly valid and the spine costs
    * nothing. Only the newly exposed frontier is requested (DESIGN.md §12).
    */
-  run(prefix: string, tail: string, promoted?: Continuation | null): void {
+  run(prefix: string, tail: string, promoted?: Continuation | null, typed = ''): void {
+    const { signal, live } = this.begin();
+    this.graph.open(prefix, tail, promoted, typed);
+    void this.grow(signal, live, true);
+  }
+
+  /**
+   * Finish the tree already on screen, without opening a new one.
+   *
+   * What typing into an unfinished word asks for. The prompt is healed back to a chunk
+   * boundary (`prediction/healing.ts`), so while the user is inside a word that prompt does
+   * not move — and a tree grown for a prompt that has not moved is not superseded, it is
+   * merely steered. Re-opening it would throw away a window that is still exactly valid and
+   * pay for an identical one; the only work left is the frontier the steering exposed, which
+   * is what typing surfaces when a candidate the model ranked low turns out to be the word
+   * being typed.
+   *
+   * So: no `open`, no stash, no re-request of the spine — the window is extended only if it
+   * was short of one, exactly as it would have been had nobody typed.
+   */
+  refine(): void {
+    const { signal, live } = this.begin();
+    void this.grow(signal, live, this.graph.needsMoreSpine());
+  }
+
+  /** Supersede anything in flight and hand back the liveness test for what replaces it. */
+  private begin(): { signal: AbortSignal; live: () => boolean } {
     this.cancel();
     const generation = ++this.generation;
     const controller = new AbortController();
     this.controller = controller;
-    const live = (): boolean => this.generation === generation && !controller.signal.aborted;
-
-    this.graph.open(prefix, tail, promoted);
-    void this.grow(controller.signal, live);
+    return {
+      signal: controller.signal,
+      live: () => this.generation === generation && !controller.signal.aborted,
+    };
   }
 
   /** Abort whatever is in flight. Nothing queued behind it will start. */
@@ -91,9 +117,11 @@ export class ExpansionScheduler {
     this.controller = null;
   }
 
-  private async grow(signal: AbortSignal, live: () => boolean): Promise<void> {
+  private async grow(signal: AbortSignal, live: () => boolean, spine: boolean): Promise<void> {
     try {
-      await this.growSpine(signal, live);
+      // A tree that is already sealed has no spine stage to run, and reporting one would
+      // put "no request" in the status bar for a run that never asked a question.
+      if (spine) await this.growSpine(signal, live);
       if (!live()) return;
 
       for (const slot of this.graph.pendingExpansions()) {

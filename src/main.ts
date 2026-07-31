@@ -26,6 +26,7 @@ import { GraphStore } from './graph/GraphStore.ts';
 import { clampDepth, glyphForCode } from './graph/keymap.ts';
 import type { GraphSnapshot } from './graph/types.ts';
 import { InputRouter } from './input/InputRouter.ts';
+import { healPrompt } from './prediction/healing.ts';
 import { PredictionSource } from './prediction/PredictionSource.ts';
 import { PredictionError } from './prediction/types.ts';
 import { BufferView } from './ui/BufferView.ts';
@@ -217,11 +218,25 @@ function schedule(prefix: string): void {
   // costs nothing but filtering, and it swaps in only once it has a phrase to show, so
   // nothing under the user's fingers moves while it is in flight.
   graph.filter(prefix, buffer.tail);
+
+  // What the model is asked is the buffer cut back to a boundary its tokenizer agrees with,
+  // never the raw prefix: mid-word, the raw prefix tokenizes into a sequence the model has
+  // effectively never seen and answers with noise (`prediction/healing.ts`). The characters
+  // cut off are handed to the store as `typed`, which is what it already means by them.
+  const { prompt, fragment } = healPrompt(prefix);
+
   // The tail is read again when the timer fires: a forward delete changes it without
   // touching the prefix, so it never announced itself here, and the tree has to open on
   // the buffer as it actually is or its first filter measures against a baseline the
   // buffer has already left.
-  debounceTimer = window.setTimeout(() => scheduler.run(prefix, buffer.tail), config.debounceMs);
+  debounceTimer = window.setTimeout(() => {
+    // Typing inside a word does not move the healed prompt, so the tree on screen is still
+    // the tree for it — not superseded, just steered. Re-opening it would discard a valid
+    // window and buy an identical one; finish it instead. This is the common case while
+    // typing, and it costs no request at all.
+    if (graph.prefix === prompt) scheduler.refine();
+    else scheduler.run(prompt, buffer.tail, null, fragment);
+  }, config.debounceMs);
 }
 
 function reportSpine(report: SpineReport): void {

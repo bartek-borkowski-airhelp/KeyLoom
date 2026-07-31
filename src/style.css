@@ -40,8 +40,32 @@ body {
 
 .masthead p {
   margin: 0.4rem 0 1.5rem;
+  max-width: 46rem;
   color: var(--muted);
   font-size: 0.9rem;
+  line-height: 1.6;
+}
+
+kbd {
+  padding: 0.05em 0.35em;
+  border: 1px solid #363c48;
+  border-bottom-width: 2px;
+  border-radius: 5px;
+  background: #22262e;
+  color: var(--text);
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 0.85em;
+}
+
+/* ── Workbench ───────────────────────────────────────────────────────────────
+   The graph renders to the right of the buffer, which is what makes the grid the
+   right hand (DESIGN.md §10). Keep it on that side. */
+
+.workbench {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(15rem, 20rem);
+  gap: 1.25rem;
+  align-items: start;
 }
 
 /* ── Buffer ──────────────────────────────────────────────────────────────────
@@ -96,6 +120,97 @@ body {
 .buffer__ghost {
   color: var(--ghost);
   font-style: italic;
+}
+
+/* ── Graph ───────────────────────────────────────────────────────────────────
+   Column = graph depth, row = vertical position, and the middle row is the greedy
+   spine. Cells are laid out by grid position only — there is no layout algorithm
+   here and there shouldn't be one (DESIGN.md §10). Rows are appended in
+   upper/spine/lower order, so the column count sets the row split. */
+
+.graph {
+  display: grid;
+  grid-template-columns: repeat(var(--graph-depth, 1), minmax(0, 1fr));
+  gap: 0.55rem;
+  transition: opacity 120ms ease-out;
+}
+
+/* A superseded tree stays visible so the field doesn't blink empty while typing,
+   but must never read as pressable — the store refuses its hotkeys. */
+.graph[data-stale="true"] {
+  opacity: 0.35;
+}
+
+.slot {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  min-height: 5rem;
+  padding: 0.7rem 0.8rem;
+  border: 1px solid #262b34;
+  border-radius: 9px;
+  background: var(--panel);
+}
+
+/* An empty slot holds its place. It is never back-filled by the next branch along:
+   a key means a location, so renumbering would move every key's meaning. */
+.slot[data-state="empty"] {
+  border-style: dashed;
+  background: none;
+  opacity: 0.4;
+}
+
+/* The greedy spine sits on the home row, under resting fingers. */
+.slot[data-row="spine"] {
+  border-color: #333c4d;
+}
+
+.slot[data-state="ready"] {
+  border-color: #3b4557;
+}
+
+.slot[data-state="ready"][data-row="spine"] {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px rgb(122 162 247 / 0.18);
+}
+
+.slot__key {
+  align-self: flex-start;
+  opacity: 0.55;
+}
+
+/* A live hotkey is the one signal that matters most: it means this exact text will
+   be committed if the key is pressed. */
+.slot[data-state="ready"] .slot__key {
+  opacity: 1;
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.slot__phrase {
+  font: 0.95rem/1.45 ui-monospace, "SF Mono", Menlo, monospace;
+  overflow-wrap: break-word;
+}
+
+/* Characters already in the buffer, shown only so the label reads as whole words
+   rather than the subword fragment the model actually produced. */
+.slot__carried {
+  color: var(--ghost);
+}
+
+.slot[data-state="candidate"] .slot__label,
+.slot[data-state="expanding"] .slot__label {
+  color: var(--muted);
+}
+
+.slot[data-state="expanding"] .slot__label {
+  animation: pulse 900ms ease-in-out infinite;
+}
+
+@keyframes pulse {
+  50% {
+    opacity: 0.35;
+  }
 }
 
 /* ── Status ────────────────────────────────────────────────────────────── */

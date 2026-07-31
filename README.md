@@ -9,24 +9,39 @@ that fall out of them.
 
 ## Current state
 
-Milestones 1–3 (issues #1, #2, #3): the whole instrument, at a single depth. Type, and three
-candidate phrasings appear to the right of the buffer, each with a live hotkey. Press one and
-the phrase commits and the next three appear.
+Milestones 1–3 and 5 (issues #1, #2, #3, #5): the whole instrument, across four columns. Type,
+and twelve slots fill in to the right of the buffer, each with a live hotkey. Press one and
+everything on the path to it commits at once.
 
 ```
-                          ┌─────────────────────┐
-                          │ ⌥Y  by 30 minutes.  │   ▲ reach up
-                          ├─────────────────────┤
- The flight was delayed   │ ⌥H  for 2 hours     │   ◀ home row = greedy spine
-            for 2 hours   ├─────────────────────┤
-        (ghost, = ⌥H)     │ ⌥N  due to a        │   ▼ reach down
-                          └─────────────────────┘
+                     ⌥Y             ⌥U             ⌥I            ⌥O
+                  ┌──────────────┬──────────────┬──────────────┬──────────────┐
+                  │ by 30        │ . I had      │ mechanical   │ The pilot    │  ▲ reach up
+                  │ minutes.     │              │ issue.       │ had to       │
+                  ├──────────────┼──────────────┼──────────────┼──────────────┤
+ The flight was ──│ for 2 hours  │ due to a     │ technical    │ We were      │  ◀ home row
+     for 2 hours  │              │              │ issue.       │ able to      │    = greedy
+   (ghost, = ⌥H)  ├──────────────┼──────────────┼──────────────┼──────────────┤
+                  │ due to a     │ and the crew │              │ I had to     │  ▼ reach down
+                  └──────────────┴──────────────┴──────────────┴──────────────┘
+                     ⌥H / ⌥N        ⌥J / ⌥M        ⌥K / ⌥,        ⌥L / ⌥.
 ```
 
-Hold `⌥` and press `H` (the model's own most likely continuation, under your resting index
-finger), `Y` (reach up) or `N` (reach down). Slots are positional: a key always means the same
-place in the grid, never a particular phrase, and an empty slot stays empty rather than being
-back-filled.
+**A column is one hop, and a row is a phrasing of that hop.** Every cell in a column continues
+the *home-row* cell to its left, so depth is sequence rather than fan-out, and a key commits the
+whole path to its node: `⌥H` inserts `for 2 hours`, `⌥J` inserts `for 2 hours due to a`, and
+`⌥I` inserts `for 2 hours due to a mechanical issue.` — twelve words of text for one keypress,
+none of it written without one.
+
+A cell shows only its own hop, because the rest of the path is the cells to its left. Reading
+before pressing is the accepted cost of committing whole paths, and adjacency is what makes it
+cheap — the SVG edges that make a row's differing paths unambiguous are #7.
+
+Slots are positional: a key always means the same place in the grid, never a particular phrase,
+and an empty slot (`⌥,` above) stays empty rather than being back-filled.
+
+`⌥⌫` takes a whole commit back, however many phrases it inserted. Plain `⌫` still deletes one
+character.
 
 Typing steers the graph rather than dismissing it. Type `d` and the `delayed` branch survives
 instantly, with no round trip — it still prefix-matches — while the ones that don't disappear:
@@ -41,13 +56,14 @@ instantly, with no round trip — it still prefix-matches — while the ones tha
                            └─────────────────────┘
 ```
 
-`⌥H` now commits `elayed for 2 hours` — the remainder only. The regeneration for the new
-prefix runs behind all this and swaps in when it lands, so the graph never blinks empty while
-a branch still matches.
+`⌥H` now commits `elayed for 2 hours` — the remainder only, and `⌥J` the remainder of its whole
+path. The regeneration for the new prefix runs behind all this and swaps in when it lands, so the
+graph never blinks empty while a branch still matches.
 
-Running at `maxDepth: 1`, the degrade-safe configuration — see `docs/DESIGN.md` §13. Not yet
-built: hop-granular undo (#4), depth beyond the first column (#5), priority scheduling across
-depths (#6), SVG edges and hold-to-reveal (#7).
+Running at `maxDepth: 4`; `maxDepth: 1` is the degrade-safe fallback and a one-line change — see
+`docs/DESIGN.md` §13. Not yet built: the rest of undo (#4 — one stack shared with typed
+characters, and restoring a hop's graph from cache), priority scheduling across depths (#6),
+SVG edges and hold-to-reveal (#7).
 
 ## Running it
 
@@ -102,12 +118,15 @@ invariant, not an optimisation.
 Cold requests (first one after a load, or after editing mid-buffer) run 50-200 ms. That's
 expected.
 
-`Re-rooted — spine promoted, no request` is what you should see after almost every commit, and
-it is the load-bearing one. The subtree under a node was generated from the prompt
-`buffer + path(node)`, and after committing that node the buffer *is* that prompt, bit for bit —
-so the tokens the model already produced past the committed phrase are still exactly valid and
-get promoted rather than refetched. A commit that reports a spine request instead means the
-promoted tail was too short to cut a phrase from, not that something broke.
+`Re-rooted — spine promoted, no request` or `Re-rooted — window extended` is what you should see
+after every commit, and it is the load-bearing one. The subtree under a node was generated from
+the prompt `buffer + path(node)`, and after committing that node the buffer *is* that prompt, bit
+for bit — so the tokens the model already produced past the committed phrase are still exactly
+valid and get promoted rather than refetched, and the off-row phrases already paid for are
+adopted by the columns that shift left into their place. `window extended` is the normal case at
+four columns: the promoted tail refills the columns it reaches and the rest of the grid asks for
+more tokens, which is one warm request rather than a regenerated tree. A commit that reports
+`Cold` instead means the prompt prefix was perturbed — that one is worth investigating.
 
 `window.keyloom.graph` in devtools dumps the current snapshot — every slot, its status, its
 hotkey and the exact text it would commit.
@@ -123,7 +142,8 @@ worth touching:
 | `forkMetric` | `top1` or `entropy`; entropy is the better instrument once tuning seriously |
 | `minPhraseWords` / `maxPhraseWords` | Floor and ceiling on node length, in words |
 | `minAlternativeProbability` | How probable a runner-up must be to earn a hotkey |
-| `maxDepth` | Grid columns; `1` is the degrade-safe configuration |
+| `maxSiblings` | Alternatives offered per hop — the upper and lower rows |
+| `maxDepth` | Grid columns, so also the most hops one keypress can commit; `1` is the degrade-safe configuration |
 
 `minPhraseWords` exists because of a measurement, not a preference: `llama-3.2-1b` is diffuse —
 only 2 of 16 positions in a sample continuation were above p=0.6 — so the threshold alone fires

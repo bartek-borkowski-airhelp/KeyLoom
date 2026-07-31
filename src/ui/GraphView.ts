@@ -15,6 +15,11 @@
  * subword fragments (`bec`, `ause`) and putting one on screen would defeat the point
  * of a glanceable overlay, so a node has no visible text until it has a phrase.
  *
+ * A cell holds one hop, and a press commits every home-row cell to its left as well. That
+ * path is legible because it is *adjacent* — reading left to right along the rows is the
+ * whole of the isomorphism, and the SVG edges of #7 are what will make it unambiguous
+ * where a row's cells belong to different paths.
+ *
  * A node renders only what it would still insert. What the user has already typed of it
  * is at the caret in real text, so repeating it in the slot would read as a promise to
  * type it twice — except where it sits mid-word, which `carried` shows dimmed so the

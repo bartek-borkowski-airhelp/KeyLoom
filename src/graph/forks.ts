@@ -110,8 +110,12 @@ export function cutPhrase(tokens: PredictedToken[], options: CutOptions = {}): P
     const previous = index > 0 ? tokens[index - 1] : undefined;
 
     // A phrase never crosses a line break: the model is starting a new paragraph, not
-    // continuing this one.
-    if (previous && token.token.includes('\n')) return cut(tokens, index, 'break', fork);
+    // continuing this one. Including at index 0, where it means this run continues
+    // nothing at all and the phrase comes out empty — a node that offers a paragraph
+    // break offers nothing, and it would commit the break into the middle of a sentence.
+    // The case is easy to miss because it needs a run that *begins* at a break, which is
+    // what an expansion's own tokens do when the model has decided the text is finished.
+    if (token.token.includes('\n')) return cut(tokens, index, 'break', fork);
     if (previous && endsSentence(previous)) return cut(tokens, index, 'sentence', fork);
 
     if (opensWord(token, index, preceding)) {
@@ -191,7 +195,15 @@ function forkAt(tokens: PredictedToken[], index: number, options: CutOptions): F
 
   const floor = options.minAlternativeProbability ?? config.minAlternativeProbability;
   const alternatives = token.alternatives
-    .filter((alt) => alt.token !== token.token && alt.probability >= floor)
+    .filter(
+      (alt) =>
+        alt.token !== token.token &&
+        alt.probability >= floor &&
+        // A branch whose opening token is a line break is the model proposing a new
+        // paragraph, and a phrase never crosses one. Offered, it would grow a label with
+        // a newline inside it and commit that break into the middle of a sentence.
+        !alt.token.includes('\n'),
+    )
     .slice(0, options.maxAlternatives ?? config.maxSiblings);
 
   // Uncertainty with nothing viable to switch to is a long tail, not a decision.

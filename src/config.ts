@@ -55,14 +55,18 @@ export const config = {
 
   /**
    * How many columns of graph the grid may hold — graph depth, since keyboard column
-   * *is* depth (DESIGN.md §10).
+   * *is* depth (DESIGN.md §10). A column is one hop, so this is also the most hops a
+   * single keypress can commit.
+   *
+   * Clamped to the keys that exist (`MAX_GRID_DEPTH`, 4): a node with no hotkey would be
+   * readable and unpressable, which is worse than absent.
    *
    * `maxDepth: 1` is the degrade-safe configuration (DESIGN.md §13): the whole loop
-   * runs — fork detection, spatial layout, hotkey commit, re-rooting — with no
-   * multi-depth scheduling to go wrong. It is the current setting, and the one to
-   * come back to if deeper expansion misbehaves.
+   * runs — fork detection, spatial layout, hotkey commit, re-rooting — with only the
+   * first column, and nothing about deeper expansion to go wrong. It is the setting to
+   * come back to, as a one-line change, if the deeper columns misbehave.
    */
-  maxDepth: 1,
+  maxDepth: 4,
 
   /** See `ForkMetric`. */
   forkMetric: 'top1' as ForkMetric,
@@ -121,9 +125,14 @@ export const config = {
   minPromotedTokens: 4,
 
   /**
-   * How many times the spine window may be extended when it ran out before the
-   * phrase was settled. Each extension is one serialized request (DESIGN.md §9), so
-   * this is a latency ceiling, not a quality knob.
+   * How many times the spine window may be extended, *per column*, when it ran out
+   * before that column's phrase was settled. Each extension is one serialized request
+   * (DESIGN.md §9), so this is a latency ceiling, not a quality knob.
+   *
+   * Per column rather than per tree because the home row is cut out of one continuous
+   * token run: a 16-token window usually covers two or three columns outright, and the
+   * budget only has to grow with depth for the case where it doesn't. At `maxDepth: 1`
+   * the ceiling is exactly what it was before deeper columns existed.
    */
   maxSpineExtensions: 2,
 } as const;
